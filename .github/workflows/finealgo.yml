@@ -1,1 +1,947 @@
+name: FineAlgo Backtest
+'on':
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'download = historical candles | audit = 67 records | demo = synthetic'
+        type: choice
+        options: [download, audit, demo]
+        default: download
+      source:
+        description: 'Public USDT futures candles'
+        type: choice
+        options: [binance, bybit]
+        default: binance
+      bot:
+        description: 'Strategy for candle runs'
+        type: choice
+        options: [Both, A4, Long5]
+        default: Both
+      first_day:
+        description: 'Start IST (YYYY-MM-DD)'
+        type: string
+        default: '2026-12-01'
+      last_day:
+        description: 'End IST, inclusive (completed days only)'
+        type: string
+        default: '2026-12-27'
+      symbols:
+        description: 'ALL = report coins per bot, or BTCUSDT,ETHUSDT'
+        type: string
+        default: ALL
+      margin:
+        description: 'INR per trade'
+        type: number
+        default: 1000
+      leverage:
+        description: 'Leverage multiplier'
+        type: number
+        default: 10
+permissions:
+  contents: read
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check repository visibility
+        env:
+          VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          if [ "$VISIBILITY" != private ]; then
+            echo "::warning::This workflow contains personal trade records. A private repository is recommended."
+          fi
+      - name: Prepare lab.py part 1
+        shell: bash
+        run: |
+          mkdir -p demo
+          cat > lab.py <<'END_FILE'
+          """Offline-capable historical simulator. All thresholds are percentage points."""
+          import csv,json,math,sys,time,urllib.parse,urllib.request,html,statistics
+          from datetime import datetime,timedelta,timezone
+          from pathlib import Path
+          from collections import defaultdict
+          ROOT=Path(__file__).resolve().parent
+          IST=timezone(timedelta(hours=5,minutes=30))
+          STEP=300
+          def stamp(t): return datetime.fromtimestamp(t,IST).strftime('%Y-%m-%d %H:%M')
+          def epoch(s):
+              s=str(s).strip()
+              if s.replace('.','',1).isdigit():
+                  n=int(float(s))
+                  while n>10**11:n//=1000
+                  return n
+              d=datetime.fromisoformat(s.replace('Z','+00:00'))
+              return int((d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp())
+          def read(path):
+              with open(path,encoding='utf-8-sig',newline='') as f:return list(csv.DictReader(f))
+          def save(p,rows,cols):
+              with open(p,'w',encoding='utf-8-sig',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]) if rows else cols.split(','));w.writeheader();w.writerows(rows)
+          def fetch(sym,start,end,source):
+              rows={}; cur=start
+              while cur<end:
+                  until=min(end,cur+STEP*1000)
+                  if source=='bybit':
+                      url='https://api.bybit.com/v5/market/kline?'+urllib.parse.urlencode(dict(category='linear',symbol=sym,interval='5',start=cur*1000,end=until*1000-1,limit=1000))
+                  else:
+                      url='https://fapi.binance.com/fapi/v1/klines?'+urllib.parse.urlencode(dict(symbol=sym,interval='5m',startTime=cur*1000,endTime=until*1000-1,limit=1000))
+                  for attempt in range(3):
+                      try:
+                          with urllib.request.urlopen(url,timeout=20) as s:data=json.load(s)
+                          if source=='bybit':
+                              if data['retCode']:raise ValueError(str(data.get('retMsg')))
+                              data=data['result']['list']
+                          if not isinstance(data,list):raise ValueError(str(data)[:120])
+                          break
+                      except Exception as err:
+                          if getattr(err,'code',0) in (400,401,403,451) or attempt==2:raise
+                          time.sleep(2**attempt)
+                  for row in data:
+                      t=epoch(row[0])
+                      if cur<=t<until:rows[t]=tuple(map(float,row[1:6]))
+                  cur=until;time.sleep(.15)
+              validate(rows,start,end)
+              return rows
+          def validate(rows,start,end):
+              for t in range(start,end,STEP):
+                  if t not in rows:raise ValueError('Missing candle IST '+stamp(t))
+                  o,h,l,c,v=rows[t]
+                  if not all(map(math.isfinite,rows[t])) or not 0<l<=min(o,c)<=max(o,c)<=h or v<0:raise ValueError('Bad OHLCV '+stamp(t))
+          def writebars(p,rows):
+              with open(p,'w',newline='') as f:
+                  w=csv.writer(f);w.writerow(['timestamp','open','high','low','close','volume'])
+                  for t in sorted(rows):w.writerow([t,*rows[t]])
+          def load(p,start,end):
+              rows={}
+              for r in read(p):
+                  d={k.lower().strip().replace(' ','_'):v for k,v in r.items()}
+                  t=epoch(d.get('timestamp') or d.get('open_time') or d.get('time'))
+                  if start<=t<end:
+                      if t in rows:raise ValueError('Duplicate '+stamp(t))
+                      rows[t]=tuple(float(d[k]) for k in ('open','high','low','close','volume'))
+              validate(rows,start,end)
+              return rows
+          def signal(bot,p,t,b,btc):
+              # t is next open. Never use OHLC of candle t in signal.
+              if bot=='A4':
+                  if t%3600:return 0
+                  ch=(btc[t-STEP][3]/btc[t-3600][0]-1)*100
+                  if abs(ch)<p['btc_hour_move_pct'] or not ch:return 0
+                  side=1 if ch>0 else -1
+                  if p['confirm_coin_direction'] and side*(b[t-STEP][3]-b[t-3600][0])<=0:return 0
+                  return side
+              k=p['dip_lookback_bars']
+              shift=int(p['require_green_reversal'])
+              drop=100*(1-b[t-(1+shift)*STEP][3]/b[t-(k+shift)*STEP][0])
+              return int(drop>=p['dip_pct'] and (not shift or b[t-STEP][3]>b[t-STEP][0]))
+          def trade(bot,sym,side,t,b,end,cfg):
+              p=cfg[bot];slip=cfg['slippage_pct_per_fill']/100
+              fee=cfg['fee_pct_per_fill']/100*(1+cfg['GST_pct_on_fee']/100)
+              entry=b[t][0]*(1+side*slip)
+              notional=cfg['margin_INR']*cfg['leverage']
+              def level(pct):return entry*(1+side*pct/100)
+              stop=level(-p['stop_pct']);one=level(p['tp1_pct']);two=level(p['tp2_pct'])
+              left=1.;gross=0.;fees=notional*fee;partial=False;ambiguous=False;first='';fills=[]
+              def close(q,px):
+                  nonlocal left,gross,fees
+                  fill=px*(1-side*slip)
+                  gross+=q*notional*side*(fill/entry-1)
+                  fees+=q*notional*fee*fill/entry
+                  left-=q;fills.append(fill)
+              limit=t+p['max_minutes']*60
+              for u in range(t,min(end,limit),STEP):
+                  o,h,l,cl,_=b[u];bad,good=(l,h) if side>0 else (h,l)
+                  hit=lambda x,y: side*(x-y)>=0
+                  if hit(stop,bad):
+                      ambiguous=hit(good,two if partial else one)
+                      close(left,o if hit(stop,o) else stop);why='BE' if partial else 'SL';break
+                  if not partial and hit(good,one):
+                      partial=True;first=stamp(u);close(p['book_pct']/100,one);stop=entry
+                      if hit(stop,bad):
+                          ambiguous=True;close(left,stop);why='BE_same_bar';break
+                  if partial and hit(good,two):
+                      close(left,two);why='TP2';break
+                  if u+STEP>=min(end,limit):
+                      close(left,cl);why='Time' if u+STEP>=limit else 'End';break
+              return dict(bot=bot,symbol=sym,side='LONG' if side>0 else 'SHORT',entry_ist=stamp(t),entry=round(entry,10),tp1_bar_ist=first,exit_bar_ist=stamp(u),exit=round(fills[-1],10),reason=why,ambiguous=int(ambiguous),gross_after_slippage=round(gross,5),fees=round(fees,5),net_INR=round(gross-fees,5)),u+STEP
+          def summary(bot,trades):
+              x=sorted(trades,key=lambda r:r['exit_bar_ist'])
+              pnl=[r['net_INR'] for r in x]
+              high=dd=level=0
+              for r in pnl:
+                  level+=r;high=max(high,level);dd=max(dd,high-level)
+              return dict(bot=bot,trades=len(pnl),wins=sum(n>0 for n in pnl),win_pct=round(100*sum(n>0 for n in pnl)/len(pnl),2) if pnl else 'NA',net_INR=round(level,2),fees_INR=round(sum(r['fees'] for r in x),2),closed_drawdown_INR=round(dd,2),ambiguous=sum(r['ambiguous'] for r in x))
+          def replay(ref):
+              rows=[]
+              for r in ref:
+                  side=1 if r['side']=='LONG' else -1
+                  raw=side*(float(r['exit'])/float(r['entry'])-1)*100
+                  reported=float(r['reported_pct']);why=r['how']
+                  test=None
+                  if r['bot']=='Long5':
+                      if why=='TP2 hit':test=3
+                      elif 'breakeven' in why:test=.5
+                      elif 'TP1 booked' in why:test=.5+.5*raw
+                      else:test=raw
+                  rows.append(dict(id=r['id'],bot=r['bot'],coin=r['symbol'],reported_pct=reported,final_move_pct=round(raw,5),estimated_pct='' if test is None else round(test,5),abs_error_pp='' if test is None else round(abs(test-reported),5),reason=why))
+              return rows
+          def report(out,title,tables,notes):
+              esc=lambda v:html.escape(str(v))
+              s="""<!doctype html><html lang="en"><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>FineAlgo Lab</title><style>body{font:16px/1.6 system-ui;background:#f3f6fb;color:#14334b;margin:auto;max-width:1080px;padding:4%}header{padding:20px;background:#14334b;color:white;border-radius:14px}small{color:#8df1d7;letter-spacing:2px}section{overflow:auto;border-radius:8px;background:white}table{border-collapse:collapse;font-variant-numeric:tabular-nums;width:100%;font-size:14px;white-space:nowrap}th,td{padding:9px;text-align:right;border-bottom:1px solid #dfe5ee}th{color:white;background:#116861}tr:nth-child(even){background:#edf4f7}h2{font-size:20px;margin-top:28px}</style><header><small>FINEALGO LAB / IST</small><h1>"""+esc(title)+'</h1></header>'
+              for note in notes:s+='<p>'+esc(note)+'</p>'
+              for label,rows in tables:
+                  s+='<h2>'+esc(label)+'</h2><section>'
+                  if rows:
+                      s+='<table><tr>'+''.join('<th>'+esc(k.replace('_',' '))+'</th>' for k in rows[0])+'</tr>'
+                      for r in rows[:200]:s+='<tr>'+''.join('<td>'+esc(v)+'</td>' for v in r.values())+'</tr>'
+                      s+='</table>'
+                  else:s+='<p>No rows.</p>'
+                  s+='</section>'
+              (out/'report.html').write_text(s+'</html>',encoding='utf8')
+          def timing(ref,cfg,out):
+              closes={epoch(r['time'])+3600:float(r['price']) for r in read(ROOT/'btc_sample.csv')}
+              events={epoch(r['entry_ist']+'+05:30'):r['side'] for r in ref if r['bot']=='A4'}
+              table=[]; results=[]
+              for t,px in sorted(closes.items()):
+                  if t-3600 not in closes:continue
+                  move=100*(px/closes[t-3600]-1)
+                  side='LONG' if move>0 else 'SHORT'
+                  pred=side if abs(move)>=cfg['A4']['btc_hour_move_pct'] else ''
+                  actual=events.get(t,'')
+                  nxt=100*(closes[t+3600]/px-1) if t+3600 in closes else None
+                  if pred and nxt is not None:results.append(nxt*(1 if pred=='LONG' else -1))
+                  table.append(dict(IST=stamp(t),previous_pct=round(move,4),BTC_filter=pred,A4_label=actual,next_pct='' if nxt is None else round(nxt,4)))
+              save(out/'hourly_check.csv',table,'')
+              k=[r for r in table if r['BTC_filter']]
+              desc=f"BTC filter only | {len(table)} hourly changes, {len(k)} signals, {sum(r['BTC_filter']==r['A4_label'] for r in k)} same direction, {sum(bool(r['A4_label']) and r['BTC_filter']!=r['A4_label'] for r in k)} opposite, {sum(not r['A4_label'] for r in k)} no matching entry time."
+              if results:desc+=f" Next hour BTC direction agreed on {sum(v>0 for v in results)} of {len(results)} available outcomes. No fill or P/L assumed."
+          END_FILE
+      - name: Prepare lab.py part 2
+        shell: bash
+        run: |
+          mkdir -p demo
+          cat >> lab.py <<'END_FILE'
+              print(desc)
+              return desc
 
+          def main(mode):
+              cfg=json.loads((ROOT/'settings.json').read_text())
+              ref=read(ROOT/'reference.csv')
+              out=ROOT/('output_'+mode);out.mkdir(exist_ok=True)
+              for file in out.glob('*'):
+                  if file.name in ['trades.csv','signals.csv','summary.csv','match.csv','report.html','coverage.csv','exit_check.csv','settings_used.json']:file.unlink()
+              if mode=='audit':
+                  rows=replay(ref);v=[x['abs_error_pp'] for x in rows if x['bot']=='Long5']
+                  save(out/'exit_check.csv',rows,'')
+                  notes=[f'Long5 • {sum(x<=.01 for x in v)} / {len(v)} results within 0.01 percentage point. Median absolute error {statistics.median(v):.5f} pp.',
+                  'Uses known exit reasons and prices from the supplied sheet. This checks arithmetic only. It cannot validate entries or predict returns.',
+                  'Long5 model: 50% at +1%, then remaining 50% at entry, +5%, or recorded final exit. Without a TP1 label, use the final move. A4 partial sizes are unknown and left blank.',
+                  'A4 • 14 team exits marked TP1 show essentially the full last move. Verify partial fills before interpreting returns.']
+                  notes.append(timing(ref,cfg,out))
+                  notes.append('Hourly sample: Airrates BTCUSDT 1h reference closes, incomplete December windows. Same-minute entries grouped. No coin confirmation in this diagnostic. The next hour is only used for scoring. See hourly_check.csv.')
+                  report(out,'Historical exit audit | 67 records',[('Long5 • 23 rows',[x for x in rows if x['bot']=='Long5']),('A4 • 44 rows',[x for x in rows if x['bot']=='A4'])],notes)
+                  print(notes[0]);return
+              if mode not in ('demo','local','download'):raise ValueError('Use audit, demo, local or download')
+              if mode=='demo':cfg=json.loads((ROOT/'demo'/'settings.json').read_text())
+              source=cfg['source']
+              if source not in ('binance','bybit'):raise ValueError('source: binance or bybit')
+              start=epoch(cfg['first_day_IST']+'T00:00:00+05:30');end=epoch(cfg['last_day_IST']+'T00:00:00+05:30')+86400
+              if end<=start or end>time.time():raise ValueError('Use completed days in IST')
+              if cfg['margin_INR']<=0 or cfg['leverage']<=0 or cfg['max_open_per_bot']<1 or min(cfg[k] for k in ['fee_pct_per_fill','GST_pct_on_fee','slippage_pct_per_fill'])<0:raise ValueError('Invalid sizing or cost')
+              bots=[x for x in ('A4','Long5') if cfg[x]['enabled']]
+              for bot in bots:
+                  p=cfg[bot]
+                  if not (0<p['book_pct']<100 and 0<p['tp1_pct']<p['tp2_pct']<100 and 0<p['stop_pct']<100 and p['max_minutes']>=5 and p['max_minutes']%5==0):raise ValueError(bot+' invalid settings')
+              look=cfg['Long5']['dip_lookback_bars']
+              if not isinstance(look,int) or look<1:raise ValueError('Invalid lookback')
+              warm=start-max(12,look+1)*STEP
+              folder=ROOT/('demo' if mode=='demo' else 'data')
+              folder.mkdir(exist_ok=True)
+              groups={bot:sorted(set(cfg['symbols'] or [x['symbol'] for x in ref if x['bot']==bot])) for bot in bots}
+              symbols=sorted(set().union(*groups.values())|{'BTCUSDT'})
+              bars={};coverage=[]
+              for sym in sorted(symbols,key=lambda x:x!='BTCUSDT'):
+                  if not sym.isalnum():raise ValueError('Bad symbol')
+                  path=folder/(source+'_'+sym+'_5m.csv')
+                  try:
+                      print('Checking',sym,flush=True)
+                      if mode=='download':
+                          try:rows=load(path,warm,end)
+                          except (ValueError,FileNotFoundError):
+                              rows=fetch(sym,warm,end,source)
+                              writebars(path,rows)
+                      else:rows=load(path,warm,end)
+                      bars[sym]=rows
+                      status='OK'
+                  except Exception as err:status='Skipped '+str(err);print(status)
+                  coverage.append(dict(symbol=sym,status=status))
+                  if sym=='BTCUSDT' and sym not in bars and 'A4' in bots:break
+              save(out/'coverage.csv',coverage,'')
+              if not bars or ('A4' in bots and 'BTCUSDT' not in bars):raise ValueError('Missing data. See coverage.csv. No backtest generated.')
+              (out/'settings_used.json').write_text(json.dumps(cfg,indent=2))
+              trades=[];signals=[];stats=[];metrics=[]
+              for bot in bots:
+                  coins=sorted(set(groups[bot])&set(bars))
+                  if not coins:continue
+                  free={};keys=set();orders=set()
+                  for t in range(start,end,STEP):
+                      if bot=='A4' and t%3600:continue
+                      for sym in coins:
+                          side=signal(bot,cfg[bot],t,bars[sym],bars.get('BTCUSDT'))
+                          if not side:continue
+                          key=(sym,t,'LONG' if side==1 else 'SHORT')
+                          keys.add(key)
+                          if free.get(sym,0)>t:status='Already open'
+                          elif sum(u>t for u in free.values())>=cfg['max_open_per_bot']:status='Capacity'
+                          else:
+                              status='Taken';orders.add(key)
+                              row,free[sym]=trade(bot,sym,side,t,bars[sym],end,cfg);trades.append(row)
+                          signals.append(dict(bot=bot,symbol=sym,entry_ist=stamp(t),side=key[2],status=status))
+                  stats.append(summary(bot,[r for r in trades if r['bot']==bot]))
+                  if mode!='demo':
+                      for shift in [0,3600 if bot=='A4' else STEP]:
+                          refs={(x['symbol'],epoch(x['entry_ist']+'+05:30')+shift,x['side']) for x in ref if x['bot']==bot and x['symbol'] in coins}
+                          refs={x for x in refs if start<=x[1]<end}
+                          metrics.append(dict(bot=bot,shift_min=shift//60,reference=len(refs),signals=len(keys),same_signal=len(refs&keys),same_trade=len(refs&orders),unmatched_signals=len(keys-refs),missed_reference=len(refs-keys)))
+              if not stats:raise ValueError('No usable symbols for enabled strategies.')
+              save(out/'summary.csv',stats,'');save(out/'trades.csv',trades,'bot,symbol,side,entry_ist,entry,tp1_bar_ist,exit_bar_ist,exit,reason,ambiguous,gross_after_slippage,fees,net_INR')
+              save(out/'signals.csv',signals,'bot,symbol,entry_ist,side,status')
+              if metrics:save(out/'match.csv',metrics,'')
+              report(out,'SYNTHETIC DEMO | No market results' if mode=='demo' else source+' | '+cfg['first_day_IST']+' to '+cfg['last_day_IST'],[('Independent strategies',stats),('Source coverage',coverage),('Reference matches',metrics),('Trades • first 200',trades)],['Hypotheses only. INR after assumed fees, GST and slippage. Funding, taxes on income, margin calls and liquidation excluded. Drawdown uses closed P/L. See settings_used.json.', 'Reference matching uses identical symbol, direction and time. Positive shifts move report labels forward only. Never use later candles for entries.'])
+              print(stats)
+          if __name__=='__main__':main(sys.argv[1] if len(sys.argv)>1 else 'audit')
+          END_FILE
+      - name: Prepare tests.py part 1
+        shell: bash
+        run: |
+          mkdir -p demo
+          cat > tests.py <<'END_FILE'
+          from lab import *
+          cfg=json.loads((ROOT/'settings.json').read_text())
+          cfg.update(fee_pct_per_fill=0,slippage_pct_per_fill=0)
+          def check(side,bars,expected,reason):
+              r,_=trade('Long5','BTCUSDT',side,0,{i*300:x for i,x in enumerate(bars)},300*len(bars),cfg)
+              assert r['net_INR']==expected and r['reason']==reason,r
+          check(1,[(100,106,97,101,9)],-200,'SL')
+          check(1,[(100,102,99,101,9)],50,'BE_same_bar')
+          check(1,[(100,100.9,99,100.8,1),(100.8,106,100.1,105,1)],300,'TP2')
+          check(-1,[(100,99.99+0.01,99.1,99.4,2),(99.4,99.9,94,95,1)],300,'TP2')
+          check(1,[(100,100.5,99,100.5,1),(96,97,95,96,1)],-400,'SL')
+          check(1,[(100,100.5,99,100.5,1)],50,'End')
+          r={i*300:(100,101,96,97,1) for i in range(-12,0)}
+          assert signal('A4',cfg['A4'],0,r,r)==-1
+          assert signal('A4',cfg['A4'],300,r,r)==0
+          r[-300]=(97,99,96,98,1)
+          assert signal('Long5',cfg['Long5'],0,r,r)==1
+          assert signal('Long5',cfg['Long5'],0,r|{0:(95,99,80,81,1)},r)==1
+          try:validate({},0,300)
+          except ValueError:pass
+          else:raise AssertionError('gap accepted')
+          print('10 checks passed')
+          END_FILE
+      - name: Prepare run_ci.py part 1
+        shell: bash
+        run: |
+          mkdir -p demo
+          cat > run_ci.py <<'END_FILE'
+          import os, re, json, csv, datetime, subprocess, sys
+          from pathlib import Path
+          from lab import main,read
+          def go():
+              mode=os.getenv("MODE","audit")
+              if mode not in ('download','local','audit','demo'):raise ValueError('mode')
+              cfg=json.loads(Path('settings.json').read_text())
+              if mode in ('download','local'):
+                  for env,key in [('FIRST','first_day_IST'),('LAST','last_day_IST'),('SOURCE','source')]:
+                      cfg[key]=os.getenv(env) or cfg[key]
+                  start,end=[datetime.date.fromisoformat(cfg[k]) for k in ('first_day_IST','last_day_IST')]
+                  if not 0<=(end-start).days<366:raise ValueError('Use 1 to 366 completed days.')
+                  syms=os.getenv('COINS','').upper().strip()
+                  if syms and syms!='ALL':
+                      syms=sorted(set(x.strip().replace('/','') for x in syms.split(',')))
+                      if not all(re.fullmatch('[A-Z0-9]{1,20}USDT',x) for x in syms):raise ValueError('Use BTCUSDT,ETHUSDT or ALL')
+                      cfg['symbols']=syms
+                  choice=os.getenv('BOT','Both')
+                  if choice not in ['Both','A4','Long5']:raise ValueError('strategy')
+                  for bot in ('A4','Long5'):cfg[bot]['enabled']=choice in ('Both',bot)
+                  for var,name in [('MARGIN','margin_INR'),('LEV','leverage')]:
+                      if os.getenv(var):cfg[name]=float(os.environ[var])
+                      if not 0<cfg[name]<= (100000000 if var=='MARGIN' else 100):raise ValueError(var)
+                  Path('settings.json').write_text(json.dumps(cfg,indent=2))
+              main(mode)
+              out=Path('output_'+mode)
+              with open(os.environ.get('GITHUB_STEP_SUMMARY','summary.md'),'a',encoding='utf8') as f:
+                  print('# FineAlgo Lab / '+mode,file=f)
+                  if mode=='audit':
+                      print('67 reference records. Exit arithmetic only. See report.html for the BTC timing test.',file=f)
+                  else:
+                      if mode=='demo':print('**Synthetic data only.**',file=f)
+                      else:print(cfg['source'],cfg['first_day_IST'],'through',cfg['last_day_IST'],'IST',file=f)
+                      print('\n|Bot|Trades|Win %|Net INR|Closed DD INR|Ambiguous|\n|---|---:|---:|---:|---:|---:|',file=f)
+                      for row in read(out/'summary.csv'):
+                          print('|'+ '|'.join(row[k] for k in ('bot','trades','win_pct','net_INR','closed_drawdown_INR','ambiguous'))+'|',file=f)
+                      skipped=[x['symbol'] for x in read(out/'coverage.csv') if x['status']!='OK']
+                      if skipped:
+                          print('::warning::Partial results. Check coverage.csv')
+                          print('\n**Partial data. Skipped** '+', '.join(skipped),file=f)
+                      print('\nHypotheses only. No funding or liquidation simulation. Download the artifact for full results.',file=f)
+          if __name__=='__main__':go()
+          END_FILE
+      - name: Prepare settings.json part 1
+        shell: bash
+        run: |
+          mkdir -p demo
+          cat > settings.json <<'END_FILE'
+          {
+           "first_day_IST":"2026-12-01", "last_day_IST":"2026-12-27",
+           "source":"binance", "symbols":[],
+           "margin_INR":1000, "leverage":10, "fee_pct_per_fill":0.05, "GST_pct_on_fee":18,
+           "slippage_pct_per_fill":0.02, "max_open_per_bot":10,
+           "A4":{"enabled":true,"btc_hour_move_pct":0.5,"confirm_coin_direction":true,"stop_pct":2,"tp1_pct":1.4,"book_pct":50,"tp2_pct":5,"max_minutes":480},
+           "Long5":{"enabled":true,"dip_lookback_bars":3,"dip_pct":2,"require_green_reversal":true,"stop_pct":2,"tp1_pct":1,"book_pct":50,"tp2_pct":5,"max_minutes":120}
+          }
+          END_FILE
+      - name: Prepare reference.csv part 1
+        shell: bash
+        run: |
+          mkdir -p demo
+          cat > reference.csv <<'END_FILE'
+          id,bot,symbol,side,entry_ist,exit_ist,entry,exit,reported_pct,how
+          675,A4,DOGEUSDT,SHORT,2026-12-27T07:30:00,2026-12-27T19:10:00,0.04837,0.04823,0.289,TP1 booked · Closed by team
+          669,A4,ZECUSDT,LONG,2026-12-23T20:05:00,2026-12-23T20:17:00,685.9,698,1.764,TP1 booked · Closed by team
+          668,A4,TRXUSDT,LONG,2026-12-23T03:30:00,2026-12-23T07:04:00,0.2834,0.2836,0.071,Closed by team
+          663,A4,DOGEUSDT,LONG,2026-12-23T01:30:00,2026-12-23T05:49:00,0.05034,0.05077,0.854,TP1 booked · Closed by team
+          662,A4,BNBUSDT,LONG,2026-12-23T01:30:00,2026-12-23T05:49:00,455.7,459.5,0.834,TP1 booked · Closed by team
+          661,A4,BTCUSDT,LONG,2026-12-23T01:30:00,2026-12-23T05:48:00,47054.6,47792.25,1.568,TP1 booked · Closed by team
+          660,A4,ZECUSDT,LONG,2026-12-23T00:30:00,2026-12-23T05:38:00,657.9,766.8,16.553,TP1 booked · Closed by team
+          658,A4,BCHUSDT,LONG,2026-12-22T08:30:00,2026-12-23T05:30:00,184.3,184.3,0.7,TP1 booked · Rest closed at entry (breakeven)
+          667,A4,ADAUSDT,LONG,2026-12-23T02:30:00,2026-12-23T05:30:00,0.1309,0.1309,0.7,TP1 booked · Rest closed at entry (breakeven)
+          666,A4,XRPUSDT,LONG,2026-12-23T02:30:00,2026-12-23T05:30:00,0.7858,0.7858,0.7,TP1 booked · Rest closed at entry (breakeven)
+          665,A4,SOLUSDT,LONG,2026-12-23T02:30:00,2026-12-23T05:30:00,61.18,61.18,0.7,TP1 booked · Rest closed at entry (breakeven)
+          664,A4,ETHUSDT,LONG,2026-12-23T02:30:00,2026-12-23T05:30:00,1550.32,1550.32,0.7,TP1 booked · Rest closed at entry (breakeven)
+          657,A4,LINKUSDT,SHORT,2026-12-21T19:30:00,2026-12-21T22:43:00,7.711,7.652,0.765,Closed by team
+          656,A4,BNBUSDT,SHORT,2026-12-21T17:30:00,2026-12-21T20:25:00,439,438.5,0.114,Closed by team
+          646,A4,AAVEUSDT,SHORT,2026-12-21T07:30:00,2026-12-21T20:05:00,92.84,92.4,0.474,Closed by team
+          654,A4,ZECUSDT,SHORT,2026-12-21T13:30:00,2026-12-21T20:04:00,646.4,641.7,0.727,TP1 booked · Closed by team
+          650,A4,SOLUSDT,SHORT,2026-12-21T13:30:00,2026-12-21T20:04:00,57.91,57.56,0.604,Closed by team
+          649,A4,ETHUSDT,SHORT,2026-12-21T13:30:00,2026-12-21T20:03:00,1490.16,1478.8,0.762,TP1 booked · Closed by team
+          651,A4,XRPUSDT,SHORT,2026-12-21T13:30:00,2026-12-21T19:35:00,0.7608,0.7542,0.868,TP1 booked · Closed by team
+          648,A4,BTCUSDT,SHORT,2026-12-21T13:30:00,2026-12-21T17:45:00,45297.6,45022.13,0.608,Closed by team
+          653,A4,BCHUSDT,SHORT,2026-12-21T13:30:00,2026-12-21T17:45:00,177.6,175.9,0.957,Closed by team
+          655,A4,CKBUSDT,LONG,2026-12-21T16:55:00,2026-12-21T17:04:00,0.001273,0.001273,0,Closed by team
+          652,A4,ADAUSDT,SHORT,2026-12-21T13:30:00,2026-12-21T16:07:00,0.1283,0.1271,0.935,Closed by team
+          647,A4,CKBUSDT,LONG,2026-12-21T13:10:00,2026-12-21T15:10:00,0.001362,0.001366,0.073,Exit signal
+          645,A4,DOGEUSDT,SHORT,2026-12-21T05:30:00,2026-12-21T14:30:00,0.04814,0.04786,0.582,Closed by team
+          643,A4,TRXUSDT,SHORT,2026-12-20T19:30:00,2026-12-21T09:53:00,0.2804,0.2796,0.285,Closed by team
+          644,A4,ALGOUSDT,LONG,2026-12-21T04:00:00,2026-12-21T05:35:00,0.1056,0.1079,1.637,TP1 booked · Exit signal
+          641,A4,BCHUSDT,LONG,2026-12-19T06:30:00,2026-12-19T10:37:00,184,186.1,1.141,TP1 booked · Closed by team
+          639,A4,BNBUSDT,LONG,2026-12-17T19:30:00,2026-12-17T23:38:00,442.6,445.6,0.678,Closed by team
+          636,A4,ZECUSDT,LONG,2026-12-17T17:30:00,2026-12-17T21:30:00,669.6,669.6,0.7,TP1 booked · Rest closed at entry (breakeven)
+          635,A4,BTCUSDT,LONG,2026-12-17T16:30:00,2026-12-17T21:30:00,45763.13,45763.13,0.7,TP1 booked · Rest closed at entry (breakeven)
+          632,A4,SOLUSDT,LONG,2026-12-17T15:30:00,2026-12-17T18:09:00,56.82,57.02,0.352,Closed by team
+          633,A4,XRPUSDT,LONG,2026-12-17T15:30:00,2026-12-17T18:09:00,0.7627,0.7663,0.472,Closed by team
+          634,A4,DOGEUSDT,LONG,2026-12-17T15:30:00,2026-12-17T18:09:00,0.04569,0.04614,0.985,TP1 booked · Closed by team
+          631,A4,ETHUSDT,LONG,2026-12-17T15:30:00,2026-12-17T18:08:00,1423.44,1441.17,1.246,TP1 booked · Closed by team
+          630,A4,ADAUSDT,LONG,2026-12-17T10:30:00,2026-12-17T15:18:00,0.1239,0.1266,2.179,TP1 booked · Closed by team
+          625,A4,CKBUSDT,LONG,2026-12-16T06:45:00,2026-12-16T07:30:00,0.001242,0.001244,0.5,TP1 booked · Rest closed at entry (breakeven)
+          623,A4,UNIUSDT,SHORT,2026-12-15T03:30:00,2026-12-15T12:19:00,3.752,3.742,0.267,Closed by team
+          622,A4,BCHUSDT,SHORT,2026-12-15T03:30:00,2026-12-15T12:19:00,180,177.7,1.278,TP1 booked · Closed by team
+          624,A4,AAVEUSDT,SHORT,2026-12-15T03:30:00,2026-12-15T07:49:00,86.24,84.79,1.681,Closed by team
+          620,A4,ETHUSDT,LONG,2026-12-15T04:00:00,2026-12-15T06:45:00,1390.51,1392.85,0.159,Exit signal
+          621,A4,ZECUSDT,LONG,2026-12-15T04:00:00,2026-12-15T04:20:00,629.86,629.99,0.5,TP1 booked · Rest closed at entry (breakeven)
+          619,A4,ETHUSDT,SHORT,2026-12-14T22:30:00,2026-12-15T04:05:00,1437.7,1390.51,1.685,TP1 booked · Closed for a higher-priority signal
+          616,A4,DOGEUSDT,SHORT,2026-12-14T21:30:00,2026-12-14T23:21:00,0.04703,0.04684,0.404,Closed by team
+          607,Long5,ZECUSDT,LONG,2026-12-11T13:15:00,2026-12-11T14:27:00,712.16,715.75,0.504,TP1 booked · Closed by team
+          585,Long5,ETHUSDT,LONG,2026-12-05T18:15:00,2026-12-05T19:40:00,1304.25,1313.09,0.679,Exit signal
+          589,Long5,BCHUSDT,LONG,2026-12-05T18:15:00,2026-12-05T19:25:00,154.6,155.5,0.517,Exit signal
+          587,Long5,BNBUSDT,LONG,2026-12-05T18:15:00,2026-12-05T19:25:00,416.8,418.34,0.687,TP1 booked · Exit signal
+          586,Long5,SOLUSDT,LONG,2026-12-05T18:15:00,2026-12-05T19:15:00,54.38,54.72,0.625,Exit signal
+          588,Long5,DOGEUSDT,LONG,2026-12-05T18:15:00,2026-12-05T19:15:00,0.04296,0.04326,0.849,TP1 booked · Exit signal
+          590,Long5,ZECUSDT,LONG,2026-12-05T18:15:00,2026-12-05T18:30:00,759.36,759.57,0.5,TP1 booked · Rest closed at entry (breakeven)
+          584,Long5,BTCUSDT,LONG,2026-12-05T18:15:00,2026-12-05T18:30:00,41582.14,41578.52,0.5,TP1 booked · Rest closed at entry (breakeven)
+          583,Long5,BTCUSDT,LONG,2026-12-05T15:55:00,2026-12-05T16:10:00,43665.26,44827.82,1.839,TP1 booked · Exit signal
+          582,Long5,ZECUSDT,LONG,2026-12-05T08:00:00,2026-12-05T08:30:00,786.9,821.68,2.717,TP1 booked · Exit signal
+          581,Long5,ZECUSDT,LONG,2026-12-05T07:20:00,2026-12-05T07:35:00,809.6,810.25,0.5,TP1 booked · Rest closed at entry (breakeven)
+          580,Long5,ZECUSDT,LONG,2026-12-05T06:55:00,2026-12-05T07:10:00,840,839.95,0.497,TP1 booked · Rest closed at entry (breakeven)
+          577,Long5,BTCUSDT,LONG,2026-12-05T04:35:00,2026-12-05T04:50:00,42964.16,45146.25150000001,3.0,TP2 hit
+          578,Long5,XRPUSDT,LONG,2026-12-05T04:35:00,2026-12-05T04:45:00,0.6651,0.69825,3.0,TP2 hit
+          579,Long5,DOGEUSDT,LONG,2026-12-05T04:35:00,2026-12-05T04:45:00,0.04434,0.046557,3.0,TP2 hit
+          575,Long5,BCHUSDT,LONG,2026-12-05T04:15:00,2026-12-05T04:40:00,172,172.1,0.5,TP1 booked · Rest closed at entry (breakeven)
+          574,Long5,ADAUSDT,LONG,2026-12-05T04:15:00,2026-12-05T04:40:00,0.1196,0.1194,0.5,TP1 booked · Rest closed at entry (breakeven)
+          571,Long5,SOLUSDT,LONG,2026-12-05T04:15:00,2026-12-05T04:40:00,55.36,55.41,0.5,TP1 booked · Rest closed at entry (breakeven)
+          573,Long5,BNBUSDT,LONG,2026-12-05T04:15:00,2026-12-05T04:40:00,423.44,424.39,0.5,TP1 booked · Rest closed at entry (breakeven)
+          576,Long5,DOGEUSDT,LONG,2026-12-05T04:20:00,2026-12-05T04:35:00,0.04691,0.04687,0.5,TP1 booked · Rest closed at entry (breakeven)
+          572,Long5,XRPUSDT,LONG,2026-12-05T04:15:00,2026-12-05T04:30:00,0.7242,0.7228,0.403,TP1 booked · Rest closed at entry (breakeven)
+          570,Long5,ETHUSDT,LONG,2026-12-05T04:15:00,2026-12-05T04:30:00,1404.73,1403.36,0.4,TP1 booked · Rest closed at entry (breakeven)
+          569,Long5,BTCUSDT,LONG,2026-12-05T04:15:00,2026-12-05T04:30:00,45957.23,45758.11,0.289,TP1 booked · Rest closed at entry (breakeven)
+          END_FILE
+      - name: Prepare btc_sample.csv part 1
+        shell: bash
+        run: |
+          mkdir -p demo
+          cat > btc_sample.csv <<'END_FILE'
+          time,price
+          2026-12-18 17:00,45644.9
+          2026-12-18 18:00,45786.8
+          2026-12-18 19:00,45763.9
+          2026-12-18 20:00,45662.7
+          2026-12-18 21:00,46010.7
+          2026-12-18 22:00,45701.2
+          2026-12-18 23:00,45715.6
+          2026-12-19 00:00,46232.8
+          2026-12-19 01:00,47002.0
+          2026-12-19 02:00,46750.1
+          2026-12-19 03:00,46910.4
+          2026-12-20 06:00,46507.3
+          2026-12-20 07:00,46525.0
+          2026-12-20 08:00,46565.1
+          2026-12-20 09:00,46449.8
+          2026-12-20 10:00,46364.1
+          2026-12-20 11:00,46475.1
+          2026-12-20 12:00,46481.8
+          2026-12-20 13:00,47057.3
+          2026-12-20 14:00,46147.1
+          2026-12-20 15:00,46360.7
+          2026-12-20 16:00,46732.2
+          2026-12-20 20:00,46568.2
+          2026-12-20 21:00,46378.1
+          2026-12-20 22:00,45957.8
+          2026-12-20 23:00,46418.3
+          2026-12-21 00:00,45968.2
+          2026-12-21 01:00,46065.9
+          2026-12-21 02:00,45625.0
+          2026-12-21 03:00,45558.5
+          2026-12-21 04:00,45664.7
+          2026-12-21 05:00,45752.1
+          2026-12-21 06:00,45842.1
+          2026-12-21 07:00,45957.3
+          2026-12-21 08:00,45276.9
+          2026-12-21 09:00,45322.1
+          2026-12-21 10:00,45101.1
+          2026-12-21 11:00,45140.2
+          2026-12-21 12:00,45040.5
+          2026-12-21 13:00,45138.1
+          2026-12-21 14:00,45051.0
+          2026-12-21 15:00,45162.0
+          2026-12-21 16:00,45228.7
+          2026-12-21 17:00,44852.0
+          2026-12-21 18:00,44808.7
+          2026-12-21 19:00,44792.1
+          2026-12-21 22:00,45098.5
+          2026-12-21 23:00,45026.7
+          2026-12-22 00:00,45005.6
+          2026-12-22 01:00,45064.6
+          2026-12-22 02:00,45450.7
+          2026-12-22 03:00,45828.6
+          2026-12-22 04:00,45600.9
+          2026-12-22 05:00,44783.1
+          2026-12-22 06:00,44832.7
+          2026-12-22 07:00,44933.0
+          2026-12-22 08:00,45519.9
+          2026-12-22 11:00,45260.0
+          2026-12-22 12:00,45206.8
+          2026-12-22 13:00,45137.4
+          2026-12-22 14:00,45463.9
+          2026-12-22 15:00,45545.2
+          2026-12-22 16:00,45350.3
+          2026-12-22 17:00,45043.6
+          2026-12-22 18:00,45292.3
+          2026-12-22 19:00,45424.9
+          2026-12-22 20:00,47044.7
+          2026-12-22 21:00,48027.6
+          2026-12-22 22:00,48741.6
+          2026-12-22 23:00,48020.2
+          2026-12-23 00:00,47484.6
+          2026-12-23 01:00,47215.1
+          2026-12-23 02:00,47442.6
+          2026-12-23 03:00,47028.3
+          2026-12-23 04:00,47212.3
+          2026-12-23 05:00,47090.8
+          2026-12-26 23:00,49324.4
+          2026-12-27 00:00,49216.9
+          2026-12-27 01:00,49259.9
+          2026-12-27 02:00,49195.1
+          2026-12-27 03:00,49274.1
+          2026-12-27 04:00,49175.0
+          2026-12-27 05:00,49227.4
+          2026-12-27 06:00,49307.8
+          2026-12-27 07:00,49580.8
+          2026-12-27 08:00,49740.3
+          2026-12-27 09:00,49653.1
+          END_FILE
+      - name: Prepare demo/settings.json part 1
+        shell: bash
+        run: |
+          mkdir -p demo
+          cat > demo/settings.json <<'END_FILE'
+          {
+            "first_day_IST": "2026-12-05",
+            "last_day_IST": "2026-12-05",
+            "source": "binance",
+            "symbols": [
+              "BTCUSDT"
+            ],
+            "margin_INR": 1000,
+            "leverage": 10,
+            "fee_pct_per_fill": 0.05,
+            "GST_pct_on_fee": 18,
+            "slippage_pct_per_fill": 0.02,
+            "max_open_per_bot": 10,
+            "A4": {
+              "enabled": true,
+              "btc_hour_move_pct": 0.5,
+              "confirm_coin_direction": true,
+              "stop_pct": 2,
+              "tp1_pct": 1.4,
+              "book_pct": 50,
+              "tp2_pct": 5,
+              "max_minutes": 480
+            },
+            "Long5": {
+              "enabled": true,
+              "dip_lookback_bars": 3,
+              "dip_pct": 2,
+              "require_green_reversal": true,
+              "stop_pct": 2,
+              "tp1_pct": 1,
+              "book_pct": 50,
+              "tp2_pct": 5,
+              "max_minutes": 120
+            }
+          }
+          END_FILE
+      - name: Prepare demo/binance_BTCUSDT_5m.csv part 1
+        shell: bash
+        run: |
+          mkdir -p demo
+          cat > demo/binance_BTCUSDT_5m.csv <<'END_FILE'
+          timestamp,open,high,low,close,volume
+          1796405400,100,100.20009999999998,99.9,100.1,80
+          1796405700,100.1,100.30030009999997,99.9999,100.20009999999998,80
+          1796406000,100.20009999999998,100.40060040009996,100.09989989999998,100.30030009999997,80
+          1796406300,100.30030009999997,100.50100100050005,100.19999979989997,100.40060040009996,80
+          1796406600,100.40060040009996,100.60150200150055,100.30019979969985,100.50100100050005,80
+          1796406900,100.50100100050005,100.70210350350204,100.40049999949956,100.60150200150055,80
+          1796407200,100.60150200150055,100.80280560700554,100.50090049949905,100.70210350350204,80
+          1796407500,100.70210350350204,100.90360841261253,100.60140139999854,100.80280560700554,80
+          1796407800,100.80280560700554,101.00451202102514,100.70200280139854,100.90360841261253,80
+          1796408100,100.90360841261253,101.10551653304616,100.80270480419992,101.00451202102514,80
+          1796408400,101.00451202102514,101.2066220495792,100.90350750900411,101.10551653304616,80
+          1796408700,101.10551653304616,101.30782867162877,101.0044110165131,101.2066220495792,80
+          1796409000,101.2066220495792,101.30782867162877,99.9932558578268,100.09334920703382,80
+          1796409300,100.09334920703382,100.19344255624085,98.89333004339069,98.99232236575645,80
+          1796409600,98.99232236575645,99.0913146881222,97.8055034129134,97.90340681973314,80
+          1796409900,97.90340681973314,98.58931808791218,97.8055034129134,98.49082726065153,80
+          1796410200,98.49082726065153,99.18085399643965,98.39233643339088,99.08177222421544,80
+          1796410500,99.08177222421544,99.77593912041829,98.98269045199123,99.67626285756073,80
+          1796410800,99.67626285756073,100.37459475514079,99.57658659470317,100.2743204347061,80
+          1796411100,100.2743204347061,100.97684232367165,100.17404611427139,100.87596635731434,80
+          1796411400,100.87596635731434,101.58270337761367,100.77509039095703,101.48122215545823,80
+          1796411700,101.48122215545823,102.19219959787937,101.37974093330277,102.09010948839098,80
+          1796412000,102.09010948839098,102.80535279546663,101.98801937890259,102.70265014532133,80
+          1796412300,102.70265014532133,103.42218491223943,102.59994749517601,103.31886604619325,80
+          1796412600,103.31886604619325,104.04271802171286,103.21554718014706,103.9387792424704,80
+          1796412900,103.9387792424704,104.66697432984314,103.83484046322793,104.56241191792523,80
+          1796413200,104.56241191792523,105.2949761758222,104.4578495060073,105.18978638943278,80
+          1796413500,105.18978638943278,105.92674603287715,105.08459660304335,105.82092510776938,80
+          1796413800,105.82092510776938,106.5623065090744,105.71510418266162,106.455850658416,80
+          1796414100,106.455850658416,107.20168034812885,106.34939480775758,107.09458576236649,80
+          1796414400,107.09458576236649,107.20168034812885,106.6665287030743,106.77330200507939,80
+          1796414700,106.77330200507939,106.88007530708445,106.34652911696509,106.45298209906414,80
+          1796415000,106.45298209906414,106.5594350811632,106.02748952961419,106.13362315276696,80
+          1796415300,106.13362315276696,106.23975677591972,105.70940706102535,105.81522228330866,80
+          1796415600,105.81522228330866,105.92103750559195,105.39227883984228,105.49777661645874,80
+          1796415900,105.49777661645874,105.60327439307518,105.07610200332275,105.18128328660936,80
+          1796416200,105.18128328660936,105.28646456989595,104.76087369731279,104.86573943674954,80
+          1796416500,104.86573943674954,104.97060517618627,104.44659107622084,104.55114221843928,80
+          1796416800,104.55114221843928,104.65569336065771,104.13325130299218,104.23748879178396,80
+          1796417100,104.23748879178396,104.34172628057573,103.82085154908319,103.9247763254086,80
+          1796417400,103.9247763254086,104.028701101734,103.50938899443594,103.61300199643237,80
+          1796417700,103.61300199643237,103.7166149984288,103.19886082745263,103.30216299044308,80
+          1796418000,103.30216299044308,103.40546515343351,102.88926424497028,102.99225650147174,80
+          1796418300,102.99225650147174,103.09524875797321,102.58059645223537,102.68327973196733,80
+          1796418600,102.68327973196733,102.7859630116993,102.27285466287866,102.37522989277143,80
+          1796418900,102.37522989277143,102.47760512266419,101.96603609889002,102.06810420309311,80
+          1796419200,102.06810420309311,102.1701723072962,101.66013799059334,101.76189989048383,80
+          1796419500,101.76189989048383,101.86366179037431,101.35515757662156,101.45661419081237,80
+          1796419800,101.45661419081237,101.65962887580817,101.35515757662156,101.55807080500317,80
+          1796420100,101.55807080500317,101.76128850468396,101.45651273419817,101.65962887580817,80
+          1796420400,101.65962887580817,101.86304979318864,101.55796924693236,101.76128850468396,80
+          1796420700,101.76128850468396,101.96491284298182,101.65952721617927,101.86304979318864,80
+          1796421000,101.86304979318864,102.06687775582479,101.76118674339544,101.96491284298182,80
+          1796421300,101.96491284298182,102.16894463358061,101.86294793013883,102.06687775582479,80
+          1796421600,102.06687775582479,102.27111357821418,101.96481087806896,102.16894463358061,80
+          1796421900,102.16894463358061,102.37338469179238,102.06677568894703,102.27111357821418,80
+          1796422200,102.27111357821418,102.47575807648417,102.16884246463597,102.37338469179238,80
+          1796422500,102.37338469179238,102.57823383456065,102.2710113071006,102.47575807648417,80
+          1796422800,102.47575807648417,102.6808120683952,102.37328231840769,102.57823383456065,80
+          1796423100,102.57823383456065,102.78349288046358,102.47565560072609,102.6808120683952,80
+          1796423400,102.6808120683952,102.78349288046358,101.44977181250721,101.55132313564285,80
+          1796423700,101.55132313564285,101.65287445877848,100.33382432256963,100.43425858115077,80
+          1796424000,100.43425858115077,100.53469283973192,99.23015225502135,99.32948173675811,80
+          1796424300,99.32948173675811,100.02538408580583,99.23015225502135,99.92545862717866,80
+          1796424600,99.92545862717866,100.62553639032066,99.82553316855147,100.52501137894173,80
+          1796424900,100.52501137894173,101.22928960866258,100.42448636756278,101.12816144721538,80
+          1796425200,101.12816144721538,101.83666534631456,101.02703328576816,101.73493041589867,80
+          1796425500,101.73493041589867,102.44768533839245,101.63319548548277,102.34533999839407,80
+          1796425800,102.34533999839407,103.0623714504228,102.24299465839567,102.95941203838443,80
+          1796426100,102.95941203838443,103.68074567912534,102.85645262634604,103.57716851061474,80
+          1796426400,103.57716851061474,104.3028301532001,103.47359134210413,104.19863152167844,80
+          1796426700,104.19863152167844,104.9286471341193,104.09443289015675,104.8238233108085,80
+          1796427000,104.8238233108085,105.55821901692403,104.7189994874977,105.45276625067336,80
+          1796427300,105.45276625067336,106.19156833102558,105.34731348442268,106.0854828481774,80
+          1796427600,106.0854828481774,106.82871774101173,105.97939736532923,106.72199574526647,80
+          1796427900,106.72199574526647,107.46969004745779,106.61527374952121,107.36232771973806,80
+          1796428200,107.36232771973806,108.11450818774254,107.25496539201832,108.0065016860565,80
+          1796428500,108.0065016860565,108.763195236869,107.89849518437043,108.65454069617283,80
+          1796428800,108.65454069617283,108.763195236869,108.22024849701022,108.32857707408431,80
+          1796429100,108.32857707408431,108.43690565115838,107.89558775151919,108.00359134286205,80
+          1796429400,108.00359134286205,108.1115949342049,107.57190098826464,107.67958056883347,80
+          1796429700,107.67958056883347,107.7872601494023,107.24918528529984,107.35654182712697,80
+          1796430000,107.35654182712697,107.46389836895409,106.92743772944395,107.0344722016456,80
+          1796430300,107.0344722016456,107.14150667384723,106.60665541625562,106.71336878504066,80
+          1796430600,106.71336878504066,106.82008215382568,106.28683545000685,106.39322867868553,80
+          1796430900,106.39322867868553,106.4996219073642,105.96797494365683,106.07404899264948,80
+          1796431200,106.07404899264948,106.18012304164212,105.65007101882587,105.75582684567154,80
+          1796431500,105.75582684567154,105.8615826725172,105.33312080576938,105.43855936513452,80
+          1796431800,105.43855936513452,105.54399792449965,105.01712144335208,105.12224368703912,80
+          1796432100,105.12224368703912,105.22736593072614,104.70207007902202,104.806876955978,80
+          1796432400,104.806876955978,104.91168383293396,104.38796386878496,104.49245632511007,80
+          1796432700,104.49245632511007,104.59694878143517,104.07479997717861,104.17897895613474,80
+          1796433000,104.17897895613474,104.28315793509087,103.76257557724708,103.86644201926634,80
+          1796433300,103.86644201926634,103.9703084612856,103.45128785051533,103.55484269320854,80
+          1796433600,103.55484269320854,103.65839753590174,103.14093398696379,103.24417816512891,80
+          1796433900,103.24417816512891,103.34742234329403,102.8315111850029,102.93444563063353,80
+          1796434200,102.93444563063353,103.14041745634042,102.8315111850029,103.03738007626416,80
+          1796434500,103.03738007626416,103.24355787379675,102.9343426961879,103.14041745634042,80
+          1796434800,103.14041745634042,103.34680143167053,103.03727703888407,103.24355787379675,80
+          1796435100,103.24355787379675,103.45014823310218,103.14031431592295,103.34680143167053,80
+          1796435400,103.34680143167053,103.55359838133528,103.24345463023886,103.45014823310218,80
+          1796435700,103.45014823310218,103.6571519797166,103.34669808486908,103.55359838133528,80
+          1796436000,103.55359838133528,103.7608091316963,103.45004478295394,103.6571519797166,80
+          1796436300,103.6571519797166,103.86456994082799,103.55349482773688,103.7608091316963,80
+          1796436600,103.7608091316963,103.9684345107688,103.6570483225646,103.86456994082799,80
+          1796436900,103.86456994082799,104.07240294527956,103.76070537088717,103.9684345107688,80
+          1796437200,103.9684345107688,104.17647534822483,103.86446607625803,104.07240294527956,80
+          1796437500,104.07240294527956,104.28065182357304,103.96833054233429,104.17647534822483,80
+          1796437800,104.17647534822483,104.28065182357304,102.92750358527495,103.03053411939435,80
+          1796438100,103.03053411939435,103.13356465351373,101.79530104583694,101.89719824408101,80
+          1796438400,101.89719824408101,101.99909544232509,100.67555273433273,100.77632906339612,80
+          1796438700,100.77632906339612,101.48236802481426,100.67555273433273,101.38098703777649,80
+          1796439000,101.38098703777649,102.09126223296315,101.27960605073872,101.98927296000315,80
+          1796439300,101.98927296000315,102.70380980636091,101.88728368704315,102.60120859776316,80
+          1796439600,102.60120859776316,103.32003266519908,102.4986073891654,103.21681584934974,80
+          1796439900,103.21681584934974,103.93995286119028,103.11359903350039,103.83611674444585,80
+          1796440200,103.83611674444585,104.56359257835743,103.7322806277014,104.45913344491252,80
+          1796440500,104.45913344491252,105.19097413382757,104.3546743114676,105.085888245582,80
+          1796440800,105.085888245582,105.82211997863054,104.98080235733642,105.7164035750555,80
+          1796441100,105.7164035750555,106.45705269850232,105.61068717148044,106.35070199650583,80
+          1796441400,106.35070199650583,107.09579501469335,106.24435129450933,106.98880620848487,80
+          1796441700,106.98880620848487,107.7383697847815,106.88181740227638,107.63073904573578,80
+          1796442000,107.63073904573578,108.3848000034902,107.52310830669005,108.2765234800102,80
+          1796442300,108.2765234800102,109.03510880351114,108.16824695653018,108.92618262089026,80
+          1796442600,108.92618262089026,109.68931945633221,108.81725643826937,109.5797397166156,80
+          1796442900,109.5797397166156,110.3474553730702,109.47015997689898,110.2372181549153,80
+          1796443200,110.2372181549153,110.3474553730702,109.7965999939501,109.90650650045055,80
+          1796443500,109.90650650045055,110.01641300695098,109.46721019396824,109.5767869809492,80
+          1796443800,109.5767869809492,109.68636376793013,109.13880856338635,109.24805662000635,80
+          1796444100,109.24805662000635,109.35730467662634,108.81139213769617,108.92031245014633,80
+          1796444400,108.92031245014633,109.02923276259646,108.48495796128309,108.59355151279588,80
+          1796444700,108.59355151279588,108.70214506430867,108.15950308739923,108.26777085825749,80
+          1796445000,108.26777085825749,108.37603862911574,107.83502457813704,107.94296754568272,80
+          1796445300,107.94296754568272,108.05091051322839,107.51151950440263,107.61913864304567,80
+          1796445600,107.61913864304567,107.7267577816887,107.18898494588942,107.29628122711654,80
+          1796445900,107.29628122711654,107.40357750834364,106.86741799105175,106.97439238343519,80
+          1796446200,106.97439238343519,107.08136677581861,106.5468157370786,106.65346920628488,80
+          1796446500,106.65346920628488,106.76012267549116,106.22717528986736,106.33350879866603,80
+          1796446800,106.33350879866603,106.43984230746469,105.90849376399777,106.01450827227004,80
+          1796447100,106.01450827227004,106.12052278054229,105.59076828270577,105.69646474745322,80
+          1796447400,105.69646474745322,105.80216121220066,105.27399597785765,105.37937535321086,80
+          1796447700,105.37937535321086,105.48475472856406,104.95817398992408,105.06323722715123,80
+          1796448000,105.06323722715123,105.16830046437838,104.64329946795431,104.74804751546978,80
+          1796448300,104.74804751546978,104.85279556298524,104.32936956955044,104.43380337292336,80
+          1796448600,104.43380337292336,104.64277541347256,104.32936956955044,104.53823717629628,80
+          1796448900,104.53823717629628,104.74741818888603,104.43369893911998,104.64277541347256,80
+          1796449200,104.64277541347256,104.85216560707491,104.5381326380591,104.74741818888603,80
+          1796449500,104.74741818888603,104.95701777268198,104.64267077069714,104.85216560707491,80
+          1796449800,104.85216560707491,105.06197479045466,104.74731344146784,104.95701777268198,80
+          1796450100,104.95701777268198,105.1670367652451,104.8520607549093,105.06197479045466,80
+          1796450400,105.06197479045466,105.27220380201034,104.9569128156642,105.1670367652451,80
+          1796450700,105.1670367652451,105.37747600581234,105.06186972847985,105.27220380201034,80
+          1796451000,105.27220380201034,105.48285348181814,105.16693159820832,105.37747600581234,80
+          1796451300,105.37747600581234,105.58833633529994,105.27209852980653,105.48285348181814,80
+          1796451600,105.48285348181814,105.69392467163523,105.37737062833632,105.58833633529994,80
+          1796451900,105.58833633529994,105.79961859630686,105.48274799896464,105.69392467163523,80
+          1796452200,105.69392467163523,105.79961859630686,104.42676020874698,104.53129150024724,80
+          1796452500,104.53129150024724,104.63582279174747,103.27806584645077,103.38144729374451,80
+          1796452800,103.38144729374451,103.48482874103824,102.1420071221398,102.24425137351332,80
+          END_FILE
+      - name: Prepare demo/binance_BTCUSDT_5m.csv part 2
+        shell: bash
+        run: |
+          mkdir -p demo
+          cat >> demo/binance_BTCUSDT_5m.csv <<'END_FILE'
+          1796453100,102.24425137351332,102.96057459863614,102.1420071221398,102.8577168817544,80
+          1796453400,102.8577168817544,103.57833804622797,102.75485916487264,103.47486318304493,80
+          1796453700,103.47486318304493,104.19980807450534,103.3713883198619,104.0957123621432,80
+          1796454000,104.0957123621432,104.82500692295237,103.99161664978107,104.72028663631606,80
+          1796454300,104.72028663631606,105.45395696449008,104.61556634967974,105.34860835613395,80
+          1796454600,105.34860835613395,106.08668070627701,105.24325974777781,105.98070000627075,80
+          1796454900,105.98070000627075,106.72320079051467,105.87471930626448,106.61658420630837,80
+          1796455200,106.61658420630837,107.36353999525777,106.50996762210207,107.25628371154623,80
+          1796455500,107.25628371154623,108.00772123522933,107.14902742783468,107.89982141381552,80
+          1796455800,107.89982141381552,108.6557675626407,107.7919215924017,108.54722034229842,80
+          1796456100,108.54722034229842,109.30770216801655,108.43867312195611,109.1985036643522,80
+          1796456400,109.1985036643522,109.96354838102464,109.08930516068784,109.85369468633832,80
+          1796456700,109.85369468633832,110.62332967131078,109.74384099165198,110.51281685445635,80
+          1796457000,110.51281685445635,111.28706964933866,110.4023040376019,111.17589375558309,80
+          1796457300,111.17589375558309,111.95479206723469,111.0647178618275,111.8429491181166,80
+          1796457600,111.8429491181166,111.95479206723469,111.39591285049147,111.50742027076224,80
+          1796457900,111.50742027076224,111.618927691033,111.06172511193999,111.17289800994995,80
+          1796458200,111.17289800994995,111.28407090795989,110.72853993660418,110.8393793159201,80
+          1796458500,110.8393793159201,110.950218695236,110.39635431679437,110.50686117797234,80
+          1796458800,110.50686117797234,110.6173680391503,110.06516525384399,110.17534059443842,80
+          1796459100,110.17534059443842,110.28551593503285,109.73496975808246,109.84481457265511,80
+          1796459400,109.84481457265511,109.95465938722775,109.40576484880822,109.51528012893715,80
+          1796459700,109.51528012893715,109.62479540906608,109.07754755426178,109.18673428855034,80
+          1796460000,109.18673428855034,109.29592102283888,108.750314911599,108.85917408568469,80
+          1796460300,108.85917408568469,108.96803325977035,108.42406396686421,108.53259656342763,80
+          1796460600,108.53259656342763,108.64112915999105,108.09879177496362,108.20699877373735,80
+          1796460900,108.20699877373735,108.31520577251108,107.77449539963872,107.88237777741614,80
+          1796461200,107.88237777741614,107.99026015519354,107.45117191343981,107.5587306440839,80
+          1796461500,107.5587306440839,107.66628937472797,107.12881839769949,107.23605445215165,80
+          1796461800,107.23605445215165,107.3432905066038,106.8074319425064,106.91434628879519,80
+          1796462100,106.91434628879519,107.02126063508398,106.48700964667887,106.5936032499288,80
+          1796462400,106.5936032499288,106.70019685317872,106.16754861773884,106.27382244017902,80
+          1796462700,106.27382244017902,106.38009626261919,105.84904597188563,105.95500097285849,80
+          1796463000,105.95500097285849,106.16701692980514,105.84904597188563,106.06095597383133,80
+          1796463300,106.06095597383133,106.27318394673493,105.9548950178575,106.16701692980514,80
+          1796463600,106.16701692980514,106.37945713068166,106.06084991287534,106.27318394673493,80
+          1796463900,106.27318394673493,106.48583658781233,106.16691076278819,106.37945713068166,80
+          1796464200,106.37945713068166,106.59232242440012,106.27307767355097,106.48583658781233,80
+          1796464500,106.48583658781233,106.69891474682451,106.37935075122452,106.59232242440012,80
+          1796464800,106.59232242440012,106.80561366157133,106.48573010197572,106.69891474682451,80
+          1796465100,106.69891474682451,106.91241927523289,106.59221583207768,106.80561366157133,80
+          1796465400,106.80561366157133,107.01933169450811,106.69880804790975,106.91241927523289,80
+          1796465700,106.91241927523289,107.12635102620261,106.80550685595766,107.01933169450811,80
+          1796466000,107.01933169450811,107.23347737722881,106.91231236281361,107.12635102620261,80
+          1796466300,107.12635102620261,107.34071085460603,107.01922467517642,107.23347737722881,80
+          1796466600,107.23347737722881,107.34071085460603,105.94785521695322,106.05390912607929,80
+          1796466900,106.05390912607929,106.15996303520535,104.78242880956672,104.88731612569242,80
+          1796467200,104.88731612569242,104.9922034418181,103.6298220926615,103.7335556483098,80
+          1796467500,103.7335556483098,104.46031293918185,103.6298220926615,104.35595698219966,80
+          1796467800,104.35595698219966,105.08707481681694,104.25160102521745,104.98209272409285,80
+          1796468100,104.98209272409285,105.71759726571783,104.87711063136877,105.61198528043741,80
+          1796468400,105.61198528043741,106.35190284931214,105.50637329515698,106.24565719212004,80
+          1796468700,106.24565719212004,106.99001426640802,106.13941153492792,106.88313113527276,80
+          1796469000,106.88313113527276,107.63195435200646,106.77624800413749,107.5244299220844,80
+          1796469300,107.5244299220844,108.27774607811851,107.41690549216231,108.1695765016169,80
+          1796469600,108.1695765016169,108.92741255458722,108.06140692511528,108.8185939606266,80
+          1796469900,108.8185939606266,109.58097702991475,108.70977536666598,109.47150552439037,80
+          1796470200,109.47150552439037,110.23846289209423,109.36203401886597,110.1283345575367,80
+          1796470500,110.1283345575367,110.8998936694468,110.01820622297916,110.78910456488192,80
+          1796470800,110.78910456488192,111.56529303146348,110.67831546031704,111.45383919227122,80
+          1796471100,111.45383919227122,112.23468478965226,111.34238535307895,112.12256222742485,80
+          1796471400,112.12256222742485,112.90809289839018,112.01043966519742,112.7952976007894,80
+          1796471700,112.7952976007894,113.58554145578051,112.68250230318861,113.47206938639414,80
+          1796472000,113.47206938639414,113.58554145578051,113.01852152505673,113.13165317823496,80
+          1796472300,113.13165317823496,113.24478483141318,112.67946596048155,112.79225821870025,80
+          1796472600,112.79225821870025,112.90505047691894,112.34142756260012,112.45388144404416,80
+          1796472900,112.45388144404416,112.56633532548818,112.00440327991231,112.11651979971202,80
+          1796473200,112.11651979971202,112.22863631951172,111.66839007007258,111.78017024031288,80
+          1796473500,111.78017024031288,111.89195041055318,111.33338489986235,111.44482972959194,80
+          1796473800,111.44482972959194,111.55627455932152,110.99938474516277,111.11049524040317,80
+          1796474100,111.11049524040317,111.22160573564356,110.66638659092729,110.77716375468196,80
+          1796474400,110.77716375468196,110.88794091843664,110.33438743115451,110.44483226341792,80
+          1796474700,110.44483226341792,110.55527709568133,110.00338426886104,110.11349776662767,80
+          1796475000,110.11349776662767,110.2236112643943,109.67337411605446,109.78315727332779,80
+          1796475300,109.78315727332779,109.8929404306011,109.34435399370629,109.4538078015078,80
+          1796475600,109.4538078015078,109.56326160930931,109.01632093172518,109.12544637810328,80
+          1796475900,109.12544637810328,109.23457182448136,108.68927196893,108.79807003896897,80
+          1796476200,108.79807003896897,108.90686810900793,108.36320415302322,108.47167582885207,80
+          1796476500,108.47167582885207,108.58014750468091,108.03811454056415,108.14626080136551,80
+          1796476800,108.14626080136551,108.25440706216686,107.71400019694245,107.82182201896141,80
+          1796477100,107.82182201896141,107.92964384098036,107.39085819635162,107.49835655290453,80
+          1796477400,107.49835655290453,107.71346076436687,107.39085819635162,107.60585490945742,80
+          1796477700,107.60585490945742,107.82117422513123,107.49824905454797,107.71346076436687,80
+          1796478000,107.71346076436687,107.92899539935635,107.6057473036025,107.82117422513123,80
+          1796478300,107.82117422513123,108.0369243947557,107.7133530509061,107.92899539935635,80
+          1796478600,107.92899539935635,108.14496131915044,107.82106640395699,108.0369243947557,80
+          1796478900,108.0369243947557,108.25310628046958,107.92888747036095,108.14496131915044,80
+          1796479200,108.14496131915044,108.36135938675004,108.03681635783128,108.25310628046958,80
+          1796479500,108.25310628046958,108.46972074613677,108.14485317418911,108.36135938675004,80
+          1796479800,108.36135938675004,108.5781904668829,108.25299802736329,108.46972074613677,80
+          1796480100,108.46972074613677,108.68676865734977,108.36125102539063,108.5781904668829,80
+          1796480400,108.5781904668829,108.79545542600711,108.46961227641602,108.68676865734977,80
+          1796480700,108.68676865734977,108.9042508814331,108.57808188869242,108.79545542600711,80
+          1796481000,108.79545542600711,108.9042508814331,107.4911067109047,107.59870541632102,80
+          1796481300,107.59870541632102,107.70630412173733,106.30870453708475,106.4151196567415,80
+          1796481600,106.4151196567415,106.52153477639823,105.13930878717683,105.24455334051734,80
+          1796481900,105.24455334051734,105.98189668122099,105.13930878717683,105.87602066056044,80
+          1796482200,105.87602066056044,106.61778806130832,105.77014463989988,106.5112767845238,80
+          1796482500,106.5112767845238,107.25749478967616,106.40476550773927,107.15034444523094,80
+          1796482800,107.15034444523094,107.90103975841421,107.04319410078571,107.79324651190232,80
+          1796483100,107.79324651190232,108.5484459969647,107.68545326539042,108.44000599097375,80
+          1796483400,108.44000599097375,109.1997366729465,108.33156598498277,109.09064602691959,80
+          1796483700,109.09064602691959,109.85493509298416,108.98155538089267,109.7451899030811,80
+          1796484000,109.7451899030811,110.51406470354206,109.63544471317802,110.40366104249958,80
+          1796484300,110.40366104249958,111.17714909176331,110.29325738145708,111.06608300875457,80
+          1796484600,111.06608300875457,111.84421198631391,110.95501692574582,111.73247950680711,80
+          1796484900,111.73247950680711,112.51527725823179,111.6207470273003,112.40287438384796,80
+          1796485200,112.40287438384796,113.19036892178119,112.29047150946411,113.07729163015105,80
+          1796485500,113.07729163015105,113.86951113531187,112.9642143385209,113.75575537993195,80
+          1796485800,113.75575537993195,114.55272820212375,113.64199962455203,114.43828991221154,80
+          1796486100,114.43828991221154,115.2400445713365,114.32385162229933,115.12491965168482,80
+          1796486400,115.12491965168482,115.2400445713365,114.66476534783703,114.77954489272976,80
+          1796486700,114.77954489272976,114.89432443762247,114.32077105179351,114.43520625805156,80
+          1796487000,114.43520625805156,114.5496414643096,113.97780873863813,114.09190063927741,80
+          1796487300,114.09190063927741,114.20599253991668,113.63587531242223,113.74962493735958,80
+          1796487600,113.74962493735958,113.86337456229693,113.29496768648495,113.4083760625475,80
+          1796487900,113.4083760625475,113.52178443861004,112.95508278342551,113.06815093435986,80
+          1796488200,113.06815093435986,113.18121908529422,112.61621753507524,112.72894648155679,80
+          1796488500,112.72894648155679,112.84167542803833,112.27836888247,112.39075964211212,80
+          1796488800,112.39075964211212,112.50315040175421,111.94153377582259,112.05358736318578,80
+          1796489100,112.05358736318578,112.16564095054896,111.60570917449512,111.71742660109622,80
+          1796489400,111.71742660109622,111.82914402769731,111.27089204697164,111.38227432129293,80
+          1796489700,111.38227432129293,111.49365659561421,110.93707937083072,111.04812749832905,80
+          1796490000,111.04812749832905,111.15917562582737,110.60426813271822,110.71498311583406,80
+          1796490300,110.71498311583406,110.82569809894989,110.27245532832006,110.38283816648655,80
+          1796490600,110.38283816648655,110.49322100465302,109.94163796233511,110.05168965198709,80
+          1796490900,110.05168965198709,110.16174134163906,109.6118130484481,109.72153458303113,80
+          1796491200,109.72153458303113,109.83125611761415,109.28297760930276,109.39236997928204,80
+          1796491500,109.39236997928204,109.50176234926131,108.95512867647486,109.0641928693442,80
+          1796491800,109.0641928693442,109.28243031927572,108.95512867647486,109.17325706221352,80
+          1796492100,109.17325706221352,109.39171274959499,109.06408380515131,109.28243031927572,80
+          1796492400,109.28243031927572,109.50110446234457,109.17314788895644,109.39171274959499,80
+          1796492700,109.39171274959499,109.61060556680691,109.28232103684539,109.50110446234457,80
+          1796493000,109.50110446234457,109.72021617237371,109.39160335788223,109.61060556680691,80
+          1796493300,109.61060556680691,109.82993638854607,109.50099496124011,109.72021617237371,80
+          1796493600,109.72021617237371,109.93976632493461,109.61049595620133,109.82993638854607,80
+          1796493900,109.82993638854607,110.04970609125954,109.72010645215752,109.93976632493461,80
+          1796494200,109.93976632493461,110.15975579735078,109.82982655860968,110.04970609125954,80
+          1796494500,110.04970609125954,110.26991555314812,109.93965638516828,110.15975579735078,80
+          1796494800,110.15975579735078,110.38018546870126,110.04959604155343,110.26991555314812,80
+          1796495100,110.26991555314812,110.49056565416994,110.15964563759498,110.38018546870126,80
+          END_FILE
+      - name: Validate strategy engine
+        run: python3 tests.py
+      - name: Run historical checks
+        env:
+          MODE: ${{ inputs.mode }}
+          FIRST: ${{ inputs.first_day }}
+          LAST: ${{ inputs.last_day }}
+          COINS: ${{ inputs.symbols }}
+          BOT: ${{ inputs.bot }}
+          MARGIN: ${{ inputs.margin }}
+          LEV: ${{ inputs.leverage }}
+          SOURCE: ${{ inputs.source }}
+        run: python3 run_ci.py
+      - name: Save report and CSV files
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: FineAlgo-${{ inputs.mode }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: output_${{ inputs.mode }}/
+          if-no-files-found: warn
+          retention-days: 14
