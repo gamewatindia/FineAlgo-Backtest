@@ -1,0 +1,25 @@
+name: portfolio
+on:
+  workflow_dispatch:
+  push:
+    branches: [optimize-breakout]
+    paths: [research/portfolio.py, .github/workflows/portfolio.yml]
+permissions:
+  contents: read
+jobs:
+  portfolio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "numpy<2.4" pandas numba
+      - run: python research/portfolio.py
+      - name: Report run page par
+        run: cat results/PORTFOLIO.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portfolio-results
+          path: results/

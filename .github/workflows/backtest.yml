@@ -482,6 +482,7 @@ jobs:
           from dataclasses import replace
           from pathlib import Path
 
+          import numpy as np
           import pandas as pd
 
           from a4 import backtest, crack, data, trades
@@ -519,6 +520,26 @@ jobs:
               df = pd.DataFrame(rows)
               head = "| " + " | ".join(map(str, df.columns)) + " |\n|" + "---|" * len(df.columns)
               return head + "\n" + "\n".join("| " + " | ".join(map(str, r)) + " |" for r in df.itertuples(index=False))
+
+
+          def breakdown(t, log):
+              """Munafa kahan se aaya: mahina, coin, side, bade trades, funding."""
+              t = t.assign(month=t.entry_time.dt.strftime("%Y-%m"), dir=t.side.map({1: "long", -1: "short"}))
+              for col, title in (("month", "Mahina"), ("symbol", "Coin"), ("dir", "Side")):
+                  g = t.groupby(col).net_pct
+                  rows = [{title: k, "trades": len(x), "total %": round(float(x.sum()), 1),
+                           "avg %": round(float(x.mean()), 3), "win": round(float((x > 0).mean()), 2)} for k, x in g]
+                  log(f"\n{table(rows)}")
+              x = t.net_pct.sort_values(ascending=False).to_numpy()
+              rng = np.random.default_rng(0)
+              # hafte ke block se resample, kyunki ek hi waqt ke trades aapas mein jude hote hain
+              weeks = [g.net_pct.to_numpy() for _, g in t.groupby(t.entry_time.dt.strftime("%G-%V"))]
+              boot = [np.concatenate([weeks[i] for i in rng.integers(0, len(weeks), len(weeks))]).mean() for _ in range(5000)]
+              lo, hi = np.percentile(boot, [2.5, 97.5])
+              hours = (t.exit_time - t.entry_time).dt.total_seconds() / 3600
+              log(f"\nKul total: {x.sum():.1f}% | top 5 trades hata kar: {x[5:].sum():.1f}% | top 10 hata kar: {x[10:].sum():.1f}%  ")
+              log(f"Avg/trade 95% range (weekly bootstrap): {lo:.3f}% se {hi:.3f}%  ")
+              log(f"Avg hold: {hours.mean():.1f} ghante | funding 0.01%/8h maan kar avg/trade: {(t.net_pct - 0.01 * hours / 8).mean():.3f}%")
 
 
           def run_engine(key, eng, path, days, log):
@@ -567,8 +588,9 @@ jobs:
                   sigs = {s: rule(d) for s, d in prices.items()}
                   if eng.long_only:
                       sigs = {s: x.clip(lower=0) for s, x in sigs.items()}
-                  rows, sl0 = [], eng.exits.sl
-                  for sl in (sl0 * 0.5, sl0, sl0 * 2):
+                  rows, sl0, mid, tight = [], eng.exits.sl, None, None
+                  extra = (0.05, 0.08) if eng.bot == "Crypto Trend" else ()
+                  for sl in sorted({sl0 * 0.5, sl0, sl0 * 2, *extra}):
                       cfg = replace(eng.exits, sl=sl)
                       res = [backtest.run(prices[s], sigs[s], cfg, s) for s in prices]
                       res = [x for x in res if not x.empty]
@@ -576,7 +598,16 @@ jobs:
                       rows.append({"SL %": round(sl * 100, 2), **backtest.summary(all_t)})
                       if sl == sl0 and res:
                           all_t.to_csv(f"results/{key}_trades_{n}.csv", index=False)
+                          mid = all_t
+                      if eng.bot == "Crypto Trend" and sl == 0.08 and res:
+                          tight = all_t
                   log(f"\nBacktest {start:%d %b %Y} se {end:%d %b %Y} (crack period se pehle):\n\n{table(rows)}")
+                  if n == 1 and mid is not None:
+                      log(f"\n### Breakdown (SL {sl0:.1%})")
+                      breakdown(mid, log)
+                      if eng.bot == "Crypto Trend":
+                          log("\n### Breakdown (SL 8%, 10x par liquidation se pehle)")
+                          breakdown(tight, log)
 
 
           def main():
