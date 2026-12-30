@@ -1,0 +1,25 @@
+name: stress
+on:
+  workflow_dispatch:
+  push:
+    branches: [optimize-breakout]
+    paths: [research/stress.py, .github/workflows/stress.yml]
+permissions:
+  contents: read
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "numpy<2.4" pandas numba
+      - run: python research/stress.py
+      - name: Report run page par
+        run: cat results/STRESS.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stress-results
+          path: results/
