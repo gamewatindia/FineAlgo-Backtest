@@ -236,6 +236,27 @@ jobs:
               return _fresh(pd.Series(state, index=d.index))
 
 
+          def crash_buy(d, pct):
+              """Ek hi candle pct% ya zyada gire to long."""
+              move = (d.close / d.close.shift() - 1) * 100
+              return pd.Series(np.where(move <= -pct, 1, 0), index=d.index)
+
+
+          def breakout(d, n, body, z, cooldown, trend=0):
+              """Pichhli n candles ke high/low ke paar bada candle. body = ATR multiples, z = 20-bar z-score."""
+              b = (d.close - d.open) / atr(d, 14)
+              score = (d.close - d.close.rolling(20).mean()) / d.close.rolling(20).std()
+              out = pd.Series(0, index=d.index)
+              for side, level in ((1, d.high.rolling(n).max().shift()), (-1, d.low.rolling(n).min().shift())):
+                  hit = ((d.close - level) * side > 0) & (b * side >= body) & (score * side >= z)
+                  if trend:
+                      hit &= (d.close - ema(d.close, trend)) * side > 0
+                  if cooldown:
+                      hit &= ~(hit.astype(float).shift().rolling(cooldown, min_periods=1).max() > 0)
+                  out[hit] = side
+              return out
+
+
           def trend_filter(sig, d, n):
               """Sirf EMA(n) ki direction wale signals. n=0 matlab filter band."""
               if not n:
@@ -278,6 +299,7 @@ jobs:
           from dataclasses import dataclass
 
           from .backtest import Config
+          from .signals import breakout, crash_buy
 
 
           @dataclass
@@ -289,22 +311,28 @@ jobs:
               warmup_days: int = 30
               long_only: bool = False
               note: str = ""
+              rules: tuple = ()     # (naam, function): 30 Dec 2026 ki research mein mile rules
 
 
           ENGINES = {
               "a4": Engine("A4 Engine", "1h", "binance", Config(tp1=0.01, tp1_frac=0.7, sl=0.03, tp2=0.03, max_bars=24),
-                           note="TP1 1%/70% kamzor andaza; SL, TP2, time exit assumption"),
+                           note="TP1 1%/70% kamzor andaza; SL, TP2, time exit assumption",
+                  rules=(("48-candle breakout, body>=1 ATR, cooldown 24", lambda d: breakout(d, 48, 1.0, 0, 24)),)),
               "crypto_trend": Engine("Crypto Trend", "1h", "binance", Config(tp1=None, tp2=None, sl=0.15, max_bars=10**9),
-                                     note="Exit = reverse signal (observed). 28/30 trades team ne manually band kiye. SL 15% assumption"),
+                                     note="Exit = reverse signal (observed). 28/30 trades team ne manually band kiye. SL 15% assumption",
+                  rules=(("48-candle breakout, body>=1.5 ATR, z>=2.5", lambda d: breakout(d, 48, 1.5, 2.5, 0)),)),
               "crypto_long_5m": Engine("Crypto Long 5M", "5m", "binance",
                                        Config(tp1=0.01, tp1_frac=0.5, sl=0.03, tp2=0.05, max_bars=288),
                                        warmup_days=10, long_only=True,
-                                       note="TP1 1%/50%, TP2 5% report ke result % se match (observed). SL 3% assumption"),
+                                       note="TP1 1%/50%, TP2 5% report ke result % se match (observed). SL 3% assumption",
+                  rules=(("5m candle 2% giri to long", lambda d: crash_buy(d, 2.0)), ("5m candle 2.5% giri to long", lambda d: crash_buy(d, 2.5)),)),
               "gold_trend": Engine("Gold Trend", "1h", "binance", Config(tp1=None, tp2=0.008, sl=0.03, max_bars=10**9),
-                                   note="Sirf 6 trades. Target 0.8% ek trade se; SL assumption. XAUUSDT data use hota hai"),
+                                   note="Sirf 6 trades. Target 0.8% ek trade se; SL assumption. XAUUSDT data use hota hai",
+                  rules=(("20-candle breakout, body>=0.5 ATR, EMA200, cooldown 24", lambda d: breakout(d, 20, 0.5, 0, 24, 200)),)),
               "nasdaq": Engine("Nasdaq Bot", "30m", "yahoo",
                                Config(tp1=None, tp2=None, sl=0.002, trail=0.002, max_bars=10**9, session_exit=True, leverage=10),
-                               note="Trailing stop 0.2% chhote losses se andaza. Yahoo sirf pichhle 60 din ka 30m data deta hai"),
+                               note="Trailing stop 0.2% chhote losses se andaza. Yahoo sirf pichhle 60 din ka 30m data deta hai",
+                  rules=(("20-candle breakout, body>=0.5 ATR, z>=1.5", lambda d: breakout(d, 20, 0.5, 1.5, 0)),)),
           }
           __END__
           cat > a4/crack.py <<'__END__'
@@ -331,9 +359,8 @@ jobs:
 
 
           def signal_candle(entry_utc, step):
-              """Entry ke waqt band hui (ya 5 min mein band hone wali) candle ka open time."""
-              slack = pd.Timedelta(minutes=5) if step >= pd.Timedelta(minutes=30) else pd.Timedelta(0)
-              return (entry_utc + slack).floor(step) - step
+              """Export ka entry time signal candle ka OPEN time hai (entry price us candle ke close se match hota hai)."""
+              return entry_utc.floor(step)
 
 
           def rank(prices, trades, tf="1h", long_only=False, tol=1, train_frac=0.6):
@@ -459,7 +486,6 @@ jobs:
 
           from a4 import backtest, crack, data, trades
           from a4.engines import ENGINES
-          from a4.signals import candidates
 
           DAY = pd.Timedelta(days=1)
 
@@ -516,13 +542,8 @@ jobs:
                                                             if gap > 0.5 else ""))
               ranking = crack.rank(recent, t, eng.tf, eng.long_only)
               ranking.to_csv(f"results/{key}_ranking.csv", index=False)
-              best = ranking.iloc[0]
-              verdict = ("accha match" if best.test_f1 >= 0.5 else "kamzor match" if best.test_f1 >= 0.2
-                         else "MATCH NAHI: ye engine crack nahi hua")
-              log(f"\n**Best rule:** `{best.rule}` | train F1 {best.train_f1:.2f} | test F1 {best.test_f1:.2f} | **{verdict}**")
               if len(t) < 20:
                   log("Trades bahut kam hain, match ittefaq ho sakta hai.")
-
               # Backtest crack wale period se PEHLE, taaki out-of-sample ho
               end = first - DAY
               start = end - days * DAY
@@ -532,20 +553,30 @@ jobs:
                   log("Backtest skip: is period ka data ab available nahi.")
                   return
               prices = prices_for(symbols, start, end, eng, log)
-              rule = dict(candidates())[best.rule]
-              sigs = {s: rule(d) for s, d in prices.items()}
-              if eng.long_only:
-                  sigs = {s: x.clip(lower=0) for s, x in sigs.items()}
-              rows, sl0 = [], eng.exits.sl
-              for sl in (sl0 * 0.5, sl0, sl0 * 2):
-                  cfg = replace(eng.exits, sl=sl)
-                  res = [backtest.run(prices[s], sigs[s], cfg, s) for s in prices]
-                  res = [x for x in res if not x.empty]
-                  all_t = pd.concat(res) if res else pd.DataFrame()
-                  rows.append({"SL %": round(sl * 100, 2), **backtest.summary(all_t)})
-                  if sl == sl0 and res:
-                      all_t.to_csv(f"results/{key}_trades.csv", index=False)
-              log(f"\nBacktest {start:%d %b %Y} se {end:%d %b %Y} (crack period se pehle):\n\n{table(rows)}")
+              step = pd.Timedelta(eng.tf)
+              real = {(r.symbol, r.side, crack.signal_candle(r.entry_utc, step)) for r in t.itertuples()}
+              lo, hi = min(x[2] for x in real), max(x[2] for x in real)
+              for n, (name, rule) in enumerate(eng.rules, 1):
+                  fired = set()
+                  for sym, d in recent.items():
+                      x = rule(d).loc[lo:hi]
+                      fired |= {(sym, int(v), i) for i, v in x[x != 0].items() if v > 0 or not eng.long_only}
+                  hits = len(fired & real)
+                  log(f"\n**Rule: {name}**  \nExport se match: {hits}/{len(real)} entries pakdi, "
+                      f"rule ne {len(fired)} signals diye (usi candle par)")
+                  sigs = {s: rule(d) for s, d in prices.items()}
+                  if eng.long_only:
+                      sigs = {s: x.clip(lower=0) for s, x in sigs.items()}
+                  rows, sl0 = [], eng.exits.sl
+                  for sl in (sl0 * 0.5, sl0, sl0 * 2):
+                      cfg = replace(eng.exits, sl=sl)
+                      res = [backtest.run(prices[s], sigs[s], cfg, s) for s in prices]
+                      res = [x for x in res if not x.empty]
+                      all_t = pd.concat(res) if res else pd.DataFrame()
+                      rows.append({"SL %": round(sl * 100, 2), **backtest.summary(all_t)})
+                      if sl == sl0 and res:
+                          all_t.to_csv(f"results/{key}_trades_{n}.csv", index=False)
+                  log(f"\nBacktest {start:%d %b %Y} se {end:%d %b %Y} (crack period se pehle):\n\n{table(rows)}")
 
 
           def main():
