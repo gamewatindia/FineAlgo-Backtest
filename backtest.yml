@@ -1,0 +1,728 @@
+# Single-file backtest. Is file ko .github/workflows/backtest.yml par rakho (PRIVATE repo,
+# kyunki andar trade history hai). Upload hote hi chalta hai; Actions tab se dobara bhi chala sakte ho.
+name: backtest
+on:
+  push:
+    paths: [.github/workflows/backtest.yml]
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: Kaunsa engine
+        type: choice
+        default: all
+        options: [all, a4, crypto_trend, crypto_long_5m, gold_trend, nasdaq]
+      days:
+        description: Backtest kitne din ka
+        default: "180"
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "numpy>=1.26" "pandas>=2.1"
+      - name: Code likho (1)
+        run: |
+          mkdir -p a4
+          cat > a4/__init__.py <<'__END__'
+
+          __END__
+          cat > a4/trades.py <<'__END__'
+          """FineAlgo trade-history export ko padhna aur audit karna."""
+          import numpy as np
+          import pandas as pd
+
+          IST = pd.Timedelta(hours=5, minutes=30)
+
+
+          def load(path, bot="A4 Engine"):
+              df = pd.read_csv(path)
+              for src, dst in (("Entry Time (IST)", "entry_utc"), ("Exit Time (IST)", "exit_utc")):
+                  df[dst] = (pd.to_datetime(df[src], format="%d %b %Y, %I:%M %p") - IST).dt.tz_localize("UTC")
+              df["id"] = df["#"].astype(int)
+              df["symbol"] = df["Coin"].str.replace("/", "", regex=False)
+              df["side"] = np.where(df["Side"] == "LONG", 1, -1)
+              df["reported_pct"] = df["Trade Result %"].astype(float) * 100
+              df["move_pct"] = df["side"] * (df["Exit Price"].astype(float) / df["Entry Price"].astype(float) - 1) * 100
+              all_ids = set(range(df["id"].min(), df["id"].max() + 1))
+              df.attrs["missing_ids"] = sorted(all_ids - set(df["id"]))
+              if bot:
+                  df = df[df["Bot"] == bot]
+              return df.sort_values("entry_utc").reset_index(drop=True)
+
+
+          def audit(df):
+              how = df["How It Closed"]
+              tp1 = df[how.str.startswith("TP1 booked") & (df["move_pct"].abs() > 0.001)]
+              raw = ((tp1["reported_pct"] - tp1["move_pct"]).abs() <= 0.02).sum()
+              return "\n".join([
+                  f"Trades: {len(df)}  |  {df.entry_utc.min():%d %b} to {df.entry_utc.max():%d %b %Y}",
+                  f"Result: {df['Result'].value_counts().to_dict()}",
+                  f"Team ne manually band kiye: {how.str.contains('Closed by team').sum()}",
+                  f"Exit signal se band: {how.str.contains('Exit signal').sum()}",
+                  f"Candle close (:30 IST) par entry: {(df.entry_utc.dt.minute == 0).sum()}",
+                  f"Median hold (hours): {((df.exit_utc - df.entry_utc).dt.total_seconds() / 3600).median():.1f}",
+                  f"TP1 booked aur baaki entry se alag price par band: {len(tp1)}; inmein se {raw} mein "
+                  "reported % = sirf exit price move (header ke mutabik booked profit bhi juda hona chahiye)",
+                  f"Poori report ke ID sequence mein gayab: {df.attrs['missing_ids']}",
+              ])
+          __END__
+          cat > a4/data.py <<'__END__'
+          """Public price data: Binance archive (crypto, gold) aur Yahoo chart API (QQQ). API key nahi chahiye."""
+          import io
+          import json
+          import urllib.error
+          import urllib.request
+          import zipfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          import pandas as pd
+
+          BINANCE = "https://data.binance.vision/data/futures/um/daily/klines"
+          YAHOO = "https://query1.finance.yahoo.com/v8/finance/chart"
+          ALIAS = {"XAUUSD": "XAUUSDT"}
+          COLS = ["open", "high", "low", "close", "volume"]
+
+
+          def _get(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return r.read()
+
+
+          def _day(symbol, day, tf):
+              try:
+                  blob = _get(f"{BINANCE}/{symbol}/{tf}/{symbol}-{tf}-{day:%Y-%m-%d}.zip")
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:  # us din ki file nahi hai
+                      return None
+                  raise
+              with zipfile.ZipFile(io.BytesIO(blob)) as z:
+                  raw = pd.read_csv(z.open(z.namelist()[0]), header=None).iloc[:, :6]
+              raw.columns = ["time", *COLS]
+              return raw[pd.to_numeric(raw["time"], errors="coerce").notna()].astype(float)
+
+
+          def _binance(symbol, start, end, tf):
+              days = pd.date_range(start, end, freq="D")
+              with ThreadPoolExecutor(8) as pool:
+                  parts = [p for p in pool.map(lambda d: _day(symbol, d, tf), days) if p is not None]
+              if not parts:
+                  raise ValueError(f"{symbol} {tf}: koi data nahi mila")
+              df = pd.concat(parts)
+              unit = "us" if df["time"].iloc[0] > 1e14 else "ms"
+              df.index = pd.to_datetime(df.pop("time").astype("int64"), unit=unit, utc=True)
+              return df
+
+
+          def _yahoo(symbol, start, end, tf):
+              p1 = int(pd.Timestamp(start, tz="UTC").timestamp())
+              p2 = int((pd.Timestamp(end, tz="UTC") + pd.Timedelta(days=1)).timestamp())
+              body = json.loads(_get(f"{YAHOO}/{symbol}?period1={p1}&period2={p2}&interval={tf}&includePrePost=false"))
+              res = body["chart"]["result"][0]
+              df = pd.DataFrame(res["indicators"]["quote"][0], index=pd.to_datetime(res["timestamp"], unit="s", utc=True))
+              return df[COLS].dropna()
+
+
+          def load(symbol, start, end, tf="1h", source="binance", cache="data"):
+              """UTC index (candle OPEN time) wala OHLCV."""
+              symbol = ALIAS.get(symbol, symbol)
+              path = Path(cache) / f"{symbol}-{tf}-{start:%Y%m%d}-{end:%Y%m%d}.csv"
+              if path.exists():
+                  return pd.read_csv(path, index_col=0, parse_dates=True)
+              df = (_yahoo if source == "yahoo" else _binance)(symbol, start, end, tf).sort_index()
+              path.parent.mkdir(parents=True, exist_ok=True)
+              df.to_csv(path)
+              return df
+          __END__
+          cat > a4/signals.py <<'__END__'
+          """Candidate entry rules. Har rule +1 (long) / -1 (short) / 0 deta hai, sirf band ho chuki candles se."""
+          import numpy as np
+          import pandas as pd
+
+
+          def ema(s, n):
+              return s.ewm(span=n, adjust=False, min_periods=n).mean()
+
+
+          def atr(d, n):
+              pc = d.close.shift()
+              tr = pd.concat([d.high - d.low, (d.high - pc).abs(), (d.low - pc).abs()], axis=1).max(axis=1)
+              return tr.ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
+
+
+          def rsi(s, n):
+              diff = s.diff()
+              up = diff.clip(lower=0).ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
+              dn = (-diff.clip(upper=0)).ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
+              return 100 - 100 / (1 + up / dn)
+
+
+          def _cross(diff):
+              """+1 jab diff zero ke upar jaye, -1 jab neeche."""
+              out = np.where((diff > 0) & (diff.shift() <= 0), 1, np.where((diff < 0) & (diff.shift() >= 0), -1, 0))
+              return pd.Series(out, index=diff.index)
+
+
+          def _fresh(state):
+              return state.where(state != state.shift(), 0)
+
+
+          def ema_cross(d, fast, slow):
+              return _cross(ema(d.close, fast) - ema(d.close, slow))
+
+
+          def macd_cross(d, fast, slow, sig):
+              line = ema(d.close, fast) - ema(d.close, slow)
+              return _cross(line - ema(line, sig))
+
+
+          def rsi_cross(d, n, band):
+              r = rsi(d.close, n)
+              up, dn = _cross(r - (50 + band)), _cross(r - (50 - band))
+              return up.clip(lower=0) + dn.clip(upper=0)
+
+
+          def donchian(d, n):
+              hi, lo = d.high.rolling(n).max().shift(), d.low.rolling(n).min().shift()
+              state = pd.Series(np.where(d.close > hi, 1, np.where(d.close < lo, -1, 0)), index=d.index)
+              return _fresh(state)
+
+
+          def bollinger(d, n, k):
+              mid, sd = d.close.rolling(n).mean(), d.close.rolling(n).std()
+              state = pd.Series(np.where(d.close > mid + k * sd, 1, np.where(d.close < mid - k * sd, -1, 0)), index=d.index)
+              return _fresh(state)
+
+
+          def supertrend(d, n, mult):
+              a = atr(d, n).to_numpy()
+              mid = ((d.high + d.low) / 2).to_numpy()
+              close = d.close.to_numpy()
+              out = np.zeros(len(d), dtype=int)
+              up = dn = np.nan
+              trend = 0
+              for i in range(len(d)):
+                  if np.isnan(a[i]):
+                      continue
+                  u, l = mid[i] + mult * a[i], mid[i] - mult * a[i]
+                  if np.isnan(up):
+                      up, dn = u, l
+                      continue
+                  new = 1 if close[i] > up else -1 if close[i] < dn else trend
+                  if new != trend and trend != 0:
+                      out[i] = new
+                  up = u if (u < up or close[i - 1] > up) else up
+                  dn = l if (l > dn or close[i - 1] < dn) else dn
+                  trend = new
+              return pd.Series(out, index=d.index)
+
+
+          def rsi_reversal(d, n, level):
+              """Oversold se wapas upar = long, overbought se wapas neeche = short."""
+              r = rsi(d.close, n)
+              return _cross(r - level).clip(lower=0) + _cross(r - (100 - level)).clip(upper=0)
+
+
+          def drop_reversal(d, n, pct):
+              """n candles mein pct% girne ke baad pehli ulti candle."""
+              move = d.close.shift() / d.close.shift(n + 1) - 1
+              state = np.where((move <= -pct / 100) & (d.close > d.open), 1,
+                               np.where((move >= pct / 100) & (d.close < d.open), -1, 0))
+              return _fresh(pd.Series(state, index=d.index))
+
+
+          def trend_filter(sig, d, n):
+              """Sirf EMA(n) ki direction wale signals. n=0 matlab filter band."""
+              if not n:
+                  return sig
+              side = np.sign(d.close - ema(d.close, n))
+              return sig.where(sig == side, 0)
+
+
+          def candidates():
+              """(naam, function) pairs."""
+              grid = []
+              for f, s in [(5, 13), (8, 21), (9, 21), (12, 26), (20, 50)]:
+                  grid.append((ema_cross, (f, s)))
+              for p in [(12, 26, 9), (8, 17, 9)]:
+                  grid.append((macd_cross, p))
+              for n in [7, 14, 21]:
+                  for band in [0, 5, 10]:
+                      grid.append((rsi_cross, (n, band)))
+              for n in [10, 20, 30, 48]:
+                  grid.append((donchian, (n,)))
+              for n in [20, 30]:
+                  for k in [1.5, 2.0, 2.5]:
+                      grid.append((bollinger, (n, k)))
+              for n in [7, 10, 14]:
+                  for m in [1.5, 2.0, 3.0]:
+                      grid.append((supertrend, (n, m)))
+              for n in [7, 14]:
+                  for level in [20, 30]:
+                      grid.append((rsi_reversal, (n, level)))
+              for n in [3, 6, 12]:
+                  for pct in [1.0, 2.0, 4.0]:
+                      grid.append((drop_reversal, (n, pct)))
+              for fn, params in grid:
+                  for filt in [0, 50, 100, 200]:
+                      name = f"{fn.__name__}{params}" + (f" + EMA{filt}" if filt else "")
+                      yield name, lambda d, fn=fn, params=params, filt=filt: trend_filter(fn(d, *params), d, filt)
+          __END__
+          cat > a4/engines.py <<'__END__'
+          """Har engine ki settings. 'observed' = export se dikha, 'assumption' = maana hua."""
+          from dataclasses import dataclass
+
+          from .backtest import Config
+
+
+          @dataclass
+          class Engine:
+              bot: str              # export mein naam
+              tf: str               # candle size
+              source: str           # binance | yahoo
+              exits: Config
+              warmup_days: int = 30
+              long_only: bool = False
+              note: str = ""
+
+
+          ENGINES = {
+              "a4": Engine("A4 Engine", "1h", "binance", Config(tp1=0.01, tp1_frac=0.7, sl=0.03, tp2=0.03, max_bars=24),
+                           note="TP1 1%/70% kamzor andaza; SL, TP2, time exit assumption"),
+              "crypto_trend": Engine("Crypto Trend", "1h", "binance", Config(tp1=None, tp2=None, sl=0.15, max_bars=10**9),
+                                     note="Exit = reverse signal (observed). 28/30 trades team ne manually band kiye. SL 15% assumption"),
+              "crypto_long_5m": Engine("Crypto Long 5M", "5m", "binance",
+                                       Config(tp1=0.01, tp1_frac=0.5, sl=0.03, tp2=0.05, max_bars=288),
+                                       warmup_days=10, long_only=True,
+                                       note="TP1 1%/50%, TP2 5% report ke result % se match (observed). SL 3% assumption"),
+              "gold_trend": Engine("Gold Trend", "1h", "binance", Config(tp1=None, tp2=0.008, sl=0.03, max_bars=10**9),
+                                   note="Sirf 6 trades. Target 0.8% ek trade se; SL assumption. XAUUSDT data use hota hai"),
+              "nasdaq": Engine("Nasdaq Bot", "30m", "yahoo",
+                               Config(tp1=None, tp2=None, sl=0.002, trail=0.002, max_bars=10**9, session_exit=True, leverage=10),
+                               note="Trailing stop 0.2% chhote losses se andaza. Yahoo sirf pichhle 60 din ka 30m data deta hai"),
+          }
+          __END__
+          cat > a4/crack.py <<'__END__'
+          """Kaunsa rule A4 ki asli entries se sabse zyada milta hai."""
+          import pandas as pd
+
+          from .signals import candidates
+
+          def _score(fired, real, tol, step):
+              """fired/real: set of (symbol, side, candle_open). Ek signal sirf ek trade se match hota hai."""
+              free = set(fired)
+              hits = 0
+              for sym, side, t in sorted(real, key=lambda x: x[2]):
+                  for off in sorted(range(-tol, tol + 1), key=abs):
+                      key = (sym, side, t + off * step)
+                      if key in free:
+                          free.remove(key)
+                          hits += 1
+                          break
+              precision = hits / len(fired) if fired else 0.0
+              recall = hits / len(real) if real else 0.0
+              f1 = 2 * precision * recall / (precision + recall) if hits else 0.0
+              return precision, recall, f1
+
+
+          def signal_candle(entry_utc, step):
+              """Entry ke waqt band hui (ya 5 min mein band hone wali) candle ka open time."""
+              slack = pd.Timedelta(minutes=5) if step >= pd.Timedelta(minutes=30) else pd.Timedelta(0)
+              return (entry_utc + slack).floor(step) - step
+
+
+          def rank(prices, trades, tf="1h", long_only=False, tol=1, train_frac=0.6):
+              """Train hisse (purani trades) par rank, test hisse (nayi trades) par check."""
+              step = pd.Timedelta(tf)
+              real = [(r.symbol, int(r.side), signal_candle(r.entry_utc, step))
+                      for r in trades.itertuples() if r.symbol in prices]
+              real.sort(key=lambda x: x[2])
+              cut = real[int(len(real) * train_frac)][2]
+              start, end = real[0][2] - tol * step, real[-1][2] + tol * step
+              out = []
+              for name, rule in candidates():
+                  fired = set()
+                  for sym, d in prices.items():
+                      s = rule(d).loc[start:end]
+                      fired |= {(sym, int(v), t) for t, v in s[s != 0].items() if v > 0 or not long_only}
+                  train = _score({x for x in fired if x[2] < cut}, [x for x in real if x[2] < cut], tol, step)
+                  test = _score({x for x in fired if x[2] >= cut}, [x for x in real if x[2] >= cut], tol, step)
+                  out.append(dict(rule=name, signals=len(fired), train_precision=train[0], train_recall=train[1],
+                                  train_f1=train[2], test_precision=test[0], test_recall=test[1], test_f1=test[2]))
+              return pd.DataFrame(out).sort_values("train_f1", ascending=False).reset_index(drop=True)
+          __END__
+      - name: Code likho (2)
+        run: |
+          cat > a4/backtest.py <<'__END__'
+          """Bar-by-bar backtest: next-candle open par entry, TP1 partial, breakeven/trailing stop, fees."""
+          from dataclasses import dataclass
+
+          import pandas as pd
+
+
+          @dataclass
+          class Config:
+              tp1: float | None = 0.01
+              tp1_frac: float = 0.70
+              sl: float = 0.03
+              tp2: float | None = 0.03
+              max_bars: int = 24
+              fee: float = 0.0005      # har side
+              slip: float = 0.0002     # har side
+              leverage: float = 10.0
+              trail: float | None = None
+              session_exit: bool = False   # din ki aakhri candle par band
+
+
+          def run(d, sig, cfg=Config(), symbol="?"):
+              trades = []
+              o, h, l, c = (d[k].to_numpy() for k in ("open", "high", "low", "close"))
+              s = sig.to_numpy()
+              day = d.index.date
+              cost = 2 * (cfg.fee + cfg.slip)
+              pos = None
+
+              def ret(price):
+                  return pos["side"] * (price / pos["px"] - 1)
+
+              def close(i, why, out):
+                  net = pos["pnl"] + pos["left"] * out - cost
+                  trades.append(dict(symbol=symbol, side=pos["side"], entry_time=d.index[pos["i"]], exit_time=d.index[i],
+                                     reason=why, net_pct=net * 100, margin_return=max(net * cfg.leverage, -1.0)))
+
+              for i in range(1, len(d)):
+                  signal = int(s[i - 1])
+                  if pos and signal == -pos["side"]:
+                      close(i, "reverse", ret(o[i]))
+                      pos = None
+                  if pos is None:
+                      # session wale engine mein pichhle din ka signal agle din nahi liya jata
+                      if signal == 0 or (cfg.session_exit and day[i] != day[i - 1]):
+                          continue
+                      pos = dict(side=signal, px=o[i], i=i, left=1.0, pnl=0.0, stop=-cfg.sl, best=0.0, kind="stop")
+                  side = pos["side"]
+                  worst, best = ret(l[i] if side > 0 else h[i]), ret(h[i] if side > 0 else l[i])
+                  gap = ret(o[i])
+                  why = out = None
+                  # Ek hi candle mein stop aur target dono aaye to stop pehle maana jata hai
+                  if worst <= pos["stop"]:
+                      why, out = pos["kind"], min(pos["stop"], gap)
+                  else:
+                      if cfg.tp1 is not None and pos["left"] == 1.0 and best >= cfg.tp1:
+                          pos["pnl"] += cfg.tp1_frac * cfg.tp1
+                          pos["left"] -= cfg.tp1_frac
+                          pos["stop"], pos["kind"] = max(pos["stop"], 0.0), "breakeven"
+                      if cfg.tp2 is not None and best >= cfg.tp2 and (cfg.tp1 is None or pos["left"] < 1.0):
+                          why, out = "target", cfg.tp2
+                      elif cfg.session_exit and (i == len(d) - 1 or day[i + 1] != day[i]):
+                          why, out = "session", ret(c[i])
+                      elif i - pos["i"] + 1 >= cfg.max_bars:
+                          why, out = "time", ret(c[i])
+                      elif cfg.trail is not None:  # agli candle se lagu
+                          pos["best"] = max(pos["best"], best)
+                          if pos["best"] - cfg.trail > pos["stop"]:
+                              pos["stop"], pos["kind"] = pos["best"] - cfg.trail, "trail"
+                  if why is None and i == len(d) - 1:
+                      why, out = "end", ret(c[i])
+                  if why:
+                      close(i, why, out)
+                      pos = None
+              return pd.DataFrame(trades)
+
+
+          def summary(t):
+              if t.empty:
+                  return dict(trades=0)
+              t = t.sort_values("exit_time")
+              equity = t["margin_return"].cumsum()  # har trade par barabar margin
+              gains, losses = t.net_pct[t.net_pct > 0].sum(), -t.net_pct[t.net_pct < 0].sum()
+              return dict(trades=len(t), win_rate=round(float((t.net_pct > 0).mean()), 3),
+                          avg_net_pct=round(float(t.net_pct.mean()), 3),
+                          profit_factor=round(float(gains / losses), 2) if losses else float("inf"),
+                          total_margin_units=round(float(equity.iloc[-1]), 2),
+                          max_drawdown_units=round(float((equity.cummax().clip(lower=0) - equity).max()), 2))
+          __END__
+          cat > main.py <<'__END__'
+          #!/usr/bin/env python3
+          """Har engine ke liye: audit -> crack -> backtest. Report results/REPORT.md mein."""
+          import argparse
+          import traceback
+          from dataclasses import replace
+          from pathlib import Path
+
+          import pandas as pd
+
+          from a4 import backtest, crack, data, trades
+          from a4.engines import ENGINES
+          from a4.signals import candidates
+
+          DAY = pd.Timedelta(days=1)
+
+
+          def prices_for(symbols, start, end, eng, log):
+              out = {}
+              for sym in symbols:
+                  try:
+                      out[sym] = data.load(sym, start, end, eng.tf, eng.source)
+                  except Exception as e:  # ek symbol fail ho to baaki chalte rahein
+                      log(f"- skip {sym}: {type(e).__name__}: {e}")
+              if not out:
+                  raise RuntimeError("Price data nahi mila")
+              return out
+
+
+          def price_gap(prices, t, tf):
+              """Export ke entry price aur humare data ka median farq (%)."""
+              gaps = []
+              for r in t.itertuples():
+                  d = prices.get(r.symbol)
+                  if d is not None:
+                      bar = d.loc[:r.entry_utc].tail(1)
+                      if len(bar) and r.entry_utc - bar.index[0] <= 2 * pd.Timedelta(tf):
+                          px = float(r._asdict().get("entry_price"))
+                          gaps.append(min(abs(bar[k].iloc[0] / px - 1) for k in ("open", "close")) * 100)
+              return float(pd.Series(gaps).median()) if gaps else float("nan")
+
+
+          def table(rows):
+              df = pd.DataFrame(rows)
+              head = "| " + " | ".join(map(str, df.columns)) + " |\n|" + "---|" * len(df.columns)
+              return head + "\n" + "\n".join("| " + " | ".join(map(str, r)) + " |" for r in df.itertuples(index=False))
+
+
+          def run_engine(key, eng, path, days, log):
+              t = trades.load(path, eng.bot)
+              if t.empty:
+                  log("Is file mein is engine ke trades nahi.")
+                  return
+              t["entry_price"] = t["Entry Price"].astype(float)
+              log(f"{len(t)} trades. {eng.note}")
+              first = t.entry_utc.min().tz_localize(None).normalize()
+              last = t.exit_utc.max().tz_localize(None).normalize()
+              symbols = sorted(t.symbol.unique())
+
+              recent = prices_for(symbols, first - eng.warmup_days * DAY, last + DAY, eng, log)
+              folder = Path(f"results/candles/{key}")
+              folder.mkdir(parents=True, exist_ok=True)
+              for sym, d in recent.items():
+                  d.to_csv(folder / f"{sym}-{eng.tf}.csv.gz")
+              gap = price_gap(recent, t, eng.tf)
+              log(f"Entry price farq (median): {gap:.3f}%" + ("  **Data source match nahi karta, result par bharosa mat karo**"
+                                                            if gap > 0.5 else ""))
+              ranking = crack.rank(recent, t, eng.tf, eng.long_only)
+              ranking.to_csv(f"results/{key}_ranking.csv", index=False)
+              best = ranking.iloc[0]
+              verdict = ("accha match" if best.test_f1 >= 0.5 else "kamzor match" if best.test_f1 >= 0.2
+                         else "MATCH NAHI: ye engine crack nahi hua")
+              log(f"\n**Best rule:** `{best.rule}` | train F1 {best.train_f1:.2f} | test F1 {best.test_f1:.2f} | **{verdict}**")
+              if len(t) < 20:
+                  log("Trades bahut kam hain, match ittefaq ho sakta hai.")
+
+              # Backtest crack wale period se PEHLE, taaki out-of-sample ho
+              end = first - DAY
+              start = end - days * DAY
+              if eng.source == "yahoo":
+                  start = max(start, pd.Timestamp.now().normalize() - 58 * DAY)
+              if start >= end:
+                  log("Backtest skip: is period ka data ab available nahi.")
+                  return
+              prices = prices_for(symbols, start, end, eng, log)
+              rule = dict(candidates())[best.rule]
+              sigs = {s: rule(d) for s, d in prices.items()}
+              if eng.long_only:
+                  sigs = {s: x.clip(lower=0) for s, x in sigs.items()}
+              rows, sl0 = [], eng.exits.sl
+              for sl in (sl0 * 0.5, sl0, sl0 * 2):
+                  cfg = replace(eng.exits, sl=sl)
+                  res = [backtest.run(prices[s], sigs[s], cfg, s) for s in prices]
+                  res = [x for x in res if not x.empty]
+                  all_t = pd.concat(res) if res else pd.DataFrame()
+                  rows.append({"SL %": round(sl * 100, 2), **backtest.summary(all_t)})
+                  if sl == sl0 and res:
+                      all_t.to_csv(f"results/{key}_trades.csv", index=False)
+              log(f"\nBacktest {start:%d %b %Y} se {end:%d %b %Y} (crack period se pehle):\n\n{table(rows)}")
+
+
+          def main():
+              p = argparse.ArgumentParser(description=__doc__)
+              p.add_argument("--trades", default="history.csv")
+              p.add_argument("--engine", default="all", choices=["all", *ENGINES])
+              p.add_argument("--days", type=int, default=180, help="backtest kitne din ka")
+              a = p.parse_args()
+              if not Path(a.trades).exists():
+                  raise SystemExit(f"{a.trades} nahi mili. Trade history file repo mein daalo.")
+              Path("results").mkdir(exist_ok=True)
+
+              report = ["# Backtest report", "units = margin ke multiples, fees + slippage ke baad.", "",
+                        trades.audit(trades.load(a.trades, None)).replace("\n", "  \n")]
+              ok = 0
+              keys = list(ENGINES) if a.engine == "all" else [a.engine]
+              for key in keys:
+                  report.append(f"\n## {ENGINES[key].bot}\n")
+                  print(f"== {key}", flush=True)
+                  try:
+                      run_engine(key, ENGINES[key], a.trades, a.days, report.append)
+                      ok += 1
+                  except Exception as e:
+                      traceback.print_exc()
+                      report.append(f"**FAIL:** {type(e).__name__}: {e}")
+              report.append("\nprime_scalper: sirf 1 trade, rule nikalna mumkin nahi.")
+              text = "\n".join(report) + "\n"
+              Path("results/REPORT.md").write_text(text, encoding="utf-8")
+              print(text)
+              if not ok:
+                  raise SystemExit("Koi engine nahi chala")
+
+
+          if __name__ == "__main__":
+              main()
+          __END__
+      - name: Trade data likho
+        run: |
+          cat > history.csv <<'__END__'
+          #,Coin,Bot,Side,Entry Time (IST),Exit Time (IST),Entry Price,Exit Price,Trade Result %,Result,How It Closed
+          680,SOL/USDT,A4 Engine,SHORT,"28 Dec 2026, 07:30 AM","28 Dec 2026, 06:06 PM",59.11,58.78,0.005580000000000001,Profit,TP1 booked · Closed by team
+          683,TRX/USDT,A4 Engine,SHORT,"28 Dec 2026, 10:30 AM","28 Dec 2026, 06:06 PM",0.2855,0.2838,0.00595,Profit,Closed by team
+          684,BNB/USDT,A4 Engine,SHORT,"28 Dec 2026, 11:30 AM","28 Dec 2026, 06:05 PM",458.3,456.1,0.0048,Profit,TP1 booked · Closed by team
+          685,BCH/USDT,A4 Engine,SHORT,"28 Dec 2026, 11:30 AM","28 Dec 2026, 05:30 PM",181.9,181.9,0.006999999999999999,Profit,TP1 booked · Rest closed at entry (breakeven)
+          687,NEAR/USDT,A4 Engine,SHORT,"28 Dec 2026, 11:30 AM","28 Dec 2026, 02:30 PM",2.123,2.095,0.01319,Profit,TP1 booked · Closed by team
+          682,BTC/USDT,A4 Engine,SHORT,"28 Dec 2026, 09:30 AM","28 Dec 2026, 02:30 PM",48344.67,48344.67,0.006999999999999999,Profit,TP1 booked · Rest closed at entry (breakeven)
+          679,XRP/USDT,A4 Engine,SHORT,"28 Dec 2026, 06:30 AM","28 Dec 2026, 01:38 PM",0.7841,0.7675,0.02117,Profit,TP1 booked · Closed by team
+          681,HBAR/USDT,A4 Engine,SHORT,"28 Dec 2026, 07:30 AM","28 Dec 2026, 01:37 PM",0.04573,0.04462,0.02427,Profit,TP1 booked · Closed by team
+          677,ADA/USDT,A4 Engine,SHORT,"28 Dec 2026, 01:30 AM","28 Dec 2026, 12:42 PM",0.125,0.1223,0.0216,Profit,TP1 booked · Closed by team
+          678,XAUUSD,Gold Trend,SHORT,"28 Dec 2026, 04:30 AM","28 Dec 2026, 08:30 AM",3628.11,3600,0.00775,Profit,Target hit
+          670,XAUUSD,Gold Trend,LONG,"24 Dec 2026, 10:30 AM","28 Dec 2026, 05:30 AM",3654.83,3628.11,-0.00731,Closed before SL,Reverse signal
+          675,DOGE/USDT,A4 Engine,SHORT,"27 Dec 2026, 07:30 AM","27 Dec 2026, 07:10 PM",0.04837,0.04823,0.00289,Profit,TP1 booked · Closed by team
+          669,ZEC/USDT,A4 Engine,LONG,"23 Dec 2026, 08:05 PM","23 Dec 2026, 08:17 PM",685.9,698,0.01764,Profit,TP1 booked · Closed by team
+          668,TRX/USDT,A4 Engine,LONG,"23 Dec 2026, 03:30 AM","23 Dec 2026, 07:04 AM",0.2834,0.2836,0.0007099999999999999,Profit,Closed by team
+          663,DOGE/USDT,A4 Engine,LONG,"23 Dec 2026, 01:30 AM","23 Dec 2026, 05:49 AM",0.05034,0.05077,0.008539999999999999,Profit,TP1 booked · Closed by team
+          662,BNB/USDT,A4 Engine,LONG,"23 Dec 2026, 01:30 AM","23 Dec 2026, 05:49 AM",455.7,459.5,0.00834,Profit,TP1 booked · Closed by team
+          661,BTC/USDT,A4 Engine,LONG,"23 Dec 2026, 01:30 AM","23 Dec 2026, 05:48 AM",47054.6,47792.25,0.01568,Profit,TP1 booked · Closed by team
+          660,ZEC/USDT,A4 Engine,LONG,"23 Dec 2026, 12:30 AM","23 Dec 2026, 05:38 AM",657.9,766.8,0.16553,Profit,TP1 booked · Closed by team
+          664,ETH/USDT,A4 Engine,LONG,"23 Dec 2026, 02:30 AM","23 Dec 2026, 05:30 AM",1550.32,1550.32,0.006999999999999999,Profit,TP1 booked · Rest closed at entry (breakeven)
+          665,SOL/USDT,A4 Engine,LONG,"23 Dec 2026, 02:30 AM","23 Dec 2026, 05:30 AM",61.18,61.18,0.006999999999999999,Profit,TP1 booked · Rest closed at entry (breakeven)
+          666,XRP/USDT,A4 Engine,LONG,"23 Dec 2026, 02:30 AM","23 Dec 2026, 05:30 AM",0.7858,0.7858,0.006999999999999999,Profit,TP1 booked · Rest closed at entry (breakeven)
+          667,ADA/USDT,A4 Engine,LONG,"23 Dec 2026, 02:30 AM","23 Dec 2026, 05:30 AM",0.1309,0.1309,0.006999999999999999,Profit,TP1 booked · Rest closed at entry (breakeven)
+          658,BCH/USDT,A4 Engine,LONG,"22 Dec 2026, 08:30 AM","23 Dec 2026, 05:30 AM",184.3,184.3,0.006999999999999999,Profit,TP1 booked · Rest closed at entry (breakeven)
+          657,LINK/USDT,A4 Engine,SHORT,"21 Dec 2026, 07:30 PM","21 Dec 2026, 10:43 PM",7.711,7.652,0.007650000000000001,Profit,Closed by team
+          656,BNB/USDT,A4 Engine,SHORT,"21 Dec 2026, 05:30 PM","21 Dec 2026, 08:25 PM",439,438.5,0.00114,Profit,Closed by team
+          646,AAVE/USDT,A4 Engine,SHORT,"21 Dec 2026, 07:30 AM","21 Dec 2026, 08:05 PM",92.84,92.4,0.004739999999999999,Profit,Closed by team
+          654,ZEC/USDT,A4 Engine,SHORT,"21 Dec 2026, 01:30 PM","21 Dec 2026, 08:04 PM",646.4,641.7,0.00727,Profit,TP1 booked · Closed by team
+          650,SOL/USDT,A4 Engine,SHORT,"21 Dec 2026, 01:30 PM","21 Dec 2026, 08:04 PM",57.91,57.56,0.00604,Profit,Closed by team
+          649,ETH/USDT,A4 Engine,SHORT,"21 Dec 2026, 01:30 PM","21 Dec 2026, 08:03 PM",1490.16,1478.8,0.00762,Profit,TP1 booked · Closed by team
+          651,XRP/USDT,A4 Engine,SHORT,"21 Dec 2026, 01:30 PM","21 Dec 2026, 07:35 PM",0.7608,0.7542,0.00868,Profit,TP1 booked · Closed by team
+          648,BTC/USDT,A4 Engine,SHORT,"21 Dec 2026, 01:30 PM","21 Dec 2026, 05:45 PM",45297.6,45022.13,0.006079999999999999,Profit,Closed by team
+          653,BCH/USDT,A4 Engine,SHORT,"21 Dec 2026, 01:30 PM","21 Dec 2026, 05:45 PM",177.6,175.9,0.00957,Profit,Closed by team
+          655,CKB/USDT,A4 Engine,LONG,"21 Dec 2026, 04:55 PM","21 Dec 2026, 05:04 PM",0.001273,0.001273,0.0,Closed before SL,Closed by team
+          652,ADA/USDT,A4 Engine,SHORT,"21 Dec 2026, 01:30 PM","21 Dec 2026, 04:07 PM",0.1283,0.1271,0.00935,Profit,Closed by team
+          647,CKB/USDT,A4 Engine,LONG,"21 Dec 2026, 01:10 PM","21 Dec 2026, 03:10 PM",0.001362,0.001366,0.00073,Profit,Exit signal
+          645,DOGE/USDT,A4 Engine,SHORT,"21 Dec 2026, 05:30 AM","21 Dec 2026, 02:30 PM",0.04814,0.04786,0.00582,Profit,Closed by team
+          643,TRX/USDT,A4 Engine,SHORT,"20 Dec 2026, 07:30 PM","21 Dec 2026, 09:53 AM",0.2804,0.2796,0.00285,Profit,Closed by team
+          644,ALGO/USDT,A4 Engine,LONG,"21 Dec 2026, 04:00 AM","21 Dec 2026, 05:35 AM",0.1056,0.1079,0.01637,Profit,TP1 booked · Exit signal
+          641,BCH/USDT,A4 Engine,LONG,"19 Dec 2026, 06:30 AM","19 Dec 2026, 10:37 AM",184,186.1,0.01141,Profit,TP1 booked · Closed by team
+          639,BNB/USDT,A4 Engine,LONG,"17 Dec 2026, 07:30 PM","17 Dec 2026, 11:38 PM",442.6,445.6,0.00678,Profit,Closed by team
+          636,ZEC/USDT,A4 Engine,LONG,"17 Dec 2026, 05:30 PM","17 Dec 2026, 09:30 PM",669.6,669.6,0.006999999999999999,Profit,TP1 booked · Rest closed at entry (breakeven)
+          635,BTC/USDT,A4 Engine,LONG,"17 Dec 2026, 04:30 PM","17 Dec 2026, 09:30 PM",45763.13,45763.13,0.006999999999999999,Profit,TP1 booked · Rest closed at entry (breakeven)
+          640,QQQ,Nasdaq Bot,LONG,"17 Dec 2026, 08:25 PM","17 Dec 2026, 08:41 PM",657.5155029296875,658.8900146484375,0.00209,Profit,Closed by team
+          632,SOL/USDT,A4 Engine,LONG,"17 Dec 2026, 03:30 PM","17 Dec 2026, 06:09 PM",56.82,57.02,0.00352,Profit,Closed by team
+          633,XRP/USDT,A4 Engine,LONG,"17 Dec 2026, 03:30 PM","17 Dec 2026, 06:09 PM",0.7627,0.7663,0.004719999999999999,Profit,Closed by team
+          634,DOGE/USDT,A4 Engine,LONG,"17 Dec 2026, 03:30 PM","17 Dec 2026, 06:09 PM",0.04569,0.04614,0.00985,Profit,TP1 booked · Closed by team
+          631,ETH/USDT,A4 Engine,LONG,"17 Dec 2026, 03:30 PM","17 Dec 2026, 06:08 PM",1423.44,1441.17,0.01246,Profit,TP1 booked · Closed by team
+          630,ADA/USDT,A4 Engine,LONG,"17 Dec 2026, 10:30 AM","17 Dec 2026, 03:18 PM",0.1239,0.1266,0.02179,Profit,TP1 booked · Closed by team
+          628,QQQ,Nasdaq Bot,LONG,"17 Dec 2026, 01:55 AM","17 Dec 2026, 02:30 AM",641.6099853515625,638.8499755859375,-0.0043,Closed before SL,Market session closed
+          625,CKB/USDT,A4 Engine,LONG,"16 Dec 2026, 06:45 AM","16 Dec 2026, 07:30 AM",0.001242,0.001244,0.005,Profit,TP1 booked · Rest closed at entry (breakeven)
+          623,UNI/USDT,A4 Engine,SHORT,"15 Dec 2026, 03:30 AM","15 Dec 2026, 12:19 PM",3.752,3.742,0.00267,Profit,Closed by team
+          622,BCH/USDT,A4 Engine,SHORT,"15 Dec 2026, 03:30 AM","15 Dec 2026, 12:19 PM",180,177.7,0.01278,Profit,TP1 booked · Closed by team
+          624,AAVE/USDT,A4 Engine,SHORT,"15 Dec 2026, 03:30 AM","15 Dec 2026, 07:49 AM",86.24,84.79,0.01681,Profit,Closed by team
+          618,ETH/USDT,Crypto Trend,SHORT,"14 Dec 2026, 10:30 PM","15 Dec 2026, 07:49 AM",1437.7,1390.06,0.03314,Profit,Closed by team
+          608,BNB/USDT,Crypto Trend,SHORT,"11 Dec 2026, 12:30 PM","15 Dec 2026, 07:49 AM",437.28,432.96,0.01207,Profit,Closed by team
+          620,ETH/USDT,A4 Engine,LONG,"15 Dec 2026, 04:00 AM","15 Dec 2026, 06:45 AM",1390.51,1392.85,0.00159,Profit,Exit signal
+          621,ZEC/USDT,A4 Engine,LONG,"15 Dec 2026, 04:00 AM","15 Dec 2026, 04:20 AM",629.86,629.99,0.005,Profit,TP1 booked · Rest closed at entry (breakeven)
+          619,ETH/USDT,A4 Engine,SHORT,"14 Dec 2026, 10:30 PM","15 Dec 2026, 04:05 AM",1437.7,1390.51,0.01685,Profit,TP1 booked · Closed for a higher-priority signal
+          617,QQQ,Nasdaq Bot,SHORT,"14 Dec 2026, 10:55 PM","14 Dec 2026, 11:30 PM",635.1900024414062,636.0399780273438,-0.00134,SL,Trailing stop hit
+          613,BTC/USDT,Crypto Trend,SHORT,"14 Dec 2026, 02:30 PM","14 Dec 2026, 11:29 PM",46855.3,46557.84,0.00635,Profit,Closed by team
+          615,DOGE/USDT,Crypto Trend,SHORT,"14 Dec 2026, 09:30 PM","14 Dec 2026, 11:21 PM",0.04703,0.04685,0.00383,Profit,Closed by team
+          616,DOGE/USDT,A4 Engine,SHORT,"14 Dec 2026, 09:30 PM","14 Dec 2026, 11:21 PM",0.04703,0.04684,0.00404,Profit,Closed by team
+          609,XRP/USDT,Crypto Trend,SHORT,"11 Dec 2026, 06:30 PM","14 Dec 2026, 11:15 PM",0.7689,0.7647,0.00546,Profit,Closed by team
+          614,QQQ,Nasdaq Bot,LONG,"14 Dec 2026, 08:25 PM","14 Dec 2026, 09:30 PM",647.010009765625,645.4849853515625,-0.00236,SL,Trailing stop hit
+          612,DOGE/USDT,Crypto Trend,LONG,"13 Dec 2026, 12:30 PM","14 Dec 2026, 03:01 PM",0.04908,0.04731,-0.03606,Closed before SL,Closed by team
+          611,BTC/USDT,Crypto Trend,LONG,"13 Dec 2026, 12:30 PM","14 Dec 2026, 03:01 PM",48656.86,46862.09,-0.03689,Closed before SL,Closed by team
+          610,QQQ,Nasdaq Bot,LONG,"11 Dec 2026, 09:25 PM","12 Dec 2026, 01:00 AM",640.2100219726562,641.7949829101562,0.00248,Profit,Trailing stop hit
+          606,DOGE/USDT,Crypto Trend,SHORT,"11 Dec 2026, 03:30 AM","11 Dec 2026, 02:27 PM",0.04706,0.04695,0.00234,Profit,Closed by team
+          607,ZEC/USDT,Crypto Long 5M,LONG,"11 Dec 2026, 01:15 PM","11 Dec 2026, 02:27 PM",712.16,715.75,0.00504,Profit,TP1 booked · Closed by team
+          605,SOL/USDT,Crypto Trend,SHORT,"11 Dec 2026, 03:30 AM","11 Dec 2026, 12:07 PM",58.2,57.75,0.00773,Profit,Closed by team
+          604,XAUUSD,Gold Trend,SHORT,"11 Dec 2026, 12:30 AM","11 Dec 2026, 04:28 AM",3704.11,3687.38,0.00452,Profit,Closed by team
+          601,BTC/USDT,Crypto Trend,SHORT,"10 Dec 2026, 08:30 PM","11 Dec 2026, 04:28 AM",47240.03,47040.07,0.00423,Profit,Closed by team
+          603,QQQ,Nasdaq Bot,SHORT,"10 Dec 2026, 10:25 PM","10 Dec 2026, 11:02 PM",640.3800048828125,639.43701171875,0.00147,Profit,Closed by team
+          602,QQQ,Nasdaq Bot,SHORT,"10 Dec 2026, 09:25 PM","10 Dec 2026, 10:00 PM",641.1099853515625,642.1799926757812,-0.00167,SL,Trailing stop hit
+          597,XRP/USDT,Crypto Trend,LONG,"09 Dec 2026, 07:30 PM","10 Dec 2026, 06:50 AM",0.8299,0.807,-0.02759,Closed before SL,Closed by team
+          599,DOGE/USDT,Crypto Trend,LONG,"09 Dec 2026, 07:30 PM","10 Dec 2026, 06:50 AM",0.05073,0.04858,-0.04238,Closed before SL,Closed by team
+          596,SOL/USDT,Crypto Trend,LONG,"09 Dec 2026, 07:30 PM","10 Dec 2026, 06:50 AM",62.93,61.1,-0.02908,Closed before SL,Closed by team
+          598,BNB/USDT,Crypto Trend,LONG,"09 Dec 2026, 07:30 PM","09 Dec 2026, 09:18 PM",464.61,464.99,0.00082,Profit,Closed by team
+          595,ETH/USDT,Crypto Trend,LONG,"09 Dec 2026, 07:30 PM","09 Dec 2026, 09:01 PM",1522.6,1529.62,0.00461,Profit,Closed by team
+          600,QQQ,Nasdaq Bot,LONG,"09 Dec 2026, 08:25 PM","09 Dec 2026, 09:00 PM",653.4149780273438,652.2000122070312,-0.00186,SL,Trailing stop hit
+          594,BTC/USDT,Crypto Trend,LONG,"09 Dec 2026, 05:30 PM","09 Dec 2026, 08:27 PM",49619.82,50456.8,0.01687,Profit,Closed by team
+          593,TRX/USDT,Crypto Trend,LONG,"07 Dec 2026, 12:30 PM","07 Dec 2026, 05:51 PM",0.2656,0.2662,0.00226,Profit,Closed by team
+          592,BCH/USDT,Crypto Trend,LONG,"07 Dec 2026, 01:30 AM","07 Dec 2026, 01:09 PM",182.6,185.5,0.01588,Profit,Closed by team
+          585,ETH/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 06:15 PM","05 Dec 2026, 07:40 PM",1304.25,1313.09,0.006790000000000001,Profit,Exit signal
+          591,ZEC/USDT,Crypto Trend,SHORT,"05 Dec 2026, 05:30 PM","05 Dec 2026, 07:31 PM",756.34,810.69,-0.07186,Closed before SL,Closed by team
+          589,BCH/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 06:15 PM","05 Dec 2026, 07:25 PM",154.6,155.5,0.00517,Profit,Exit signal
+          587,BNB/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 06:15 PM","05 Dec 2026, 07:25 PM",416.8,418.34,0.00687,Profit,TP1 booked · Exit signal
+          586,SOL/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 06:15 PM","05 Dec 2026, 07:15 PM",54.38,54.72,0.00625,Profit,Exit signal
+          588,DOGE/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 06:15 PM","05 Dec 2026, 07:15 PM",0.04296,0.04326,0.00849,Profit,TP1 booked · Exit signal
+          590,ZEC/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 06:15 PM","05 Dec 2026, 06:30 PM",759.36,759.57,0.005,Profit,TP1 booked · Rest closed at entry (breakeven)
+          584,BTC/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 06:15 PM","05 Dec 2026, 06:30 PM",41582.14,41578.52,0.005,Profit,TP1 booked · Rest closed at entry (breakeven)
+          583,BTC/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 03:55 PM","05 Dec 2026, 04:10 PM",43665.26,44827.82,0.01839,Profit,TP1 booked · Exit signal
+          582,ZEC/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 08:00 AM","05 Dec 2026, 08:30 AM",786.9,821.68,0.02717,Profit,TP1 booked · Exit signal
+          581,ZEC/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 07:20 AM","05 Dec 2026, 07:35 AM",809.6,810.25,0.005,Profit,TP1 booked · Rest closed at entry (breakeven)
+          580,ZEC/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 06:55 AM","05 Dec 2026, 07:10 AM",840,839.95,0.00497,Profit,TP1 booked · Rest closed at entry (breakeven)
+          577,BTC/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 04:35 AM","05 Dec 2026, 04:50 AM",42964.16,45146.25150000001,0.03,Profit,TP2 hit
+          579,DOGE/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 04:35 AM","05 Dec 2026, 04:45 AM",0.04434,0.046557,0.03,Profit,TP2 hit
+          578,XRP/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 04:35 AM","05 Dec 2026, 04:45 AM",0.6651,0.69825,0.03,Profit,TP2 hit
+          573,BNB/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 04:15 AM","05 Dec 2026, 04:40 AM",423.44,424.39,0.005,Profit,TP1 booked · Rest closed at entry (breakeven)
+          571,SOL/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 04:15 AM","05 Dec 2026, 04:40 AM",55.36,55.41,0.005,Profit,TP1 booked · Rest closed at entry (breakeven)
+          575,BCH/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 04:15 AM","05 Dec 2026, 04:40 AM",172,172.1,0.005,Profit,TP1 booked · Rest closed at entry (breakeven)
+          574,ADA/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 04:15 AM","05 Dec 2026, 04:40 AM",0.1196,0.1194,0.005,Profit,TP1 booked · Rest closed at entry (breakeven)
+          576,DOGE/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 04:20 AM","05 Dec 2026, 04:35 AM",0.04691,0.04687,0.005,Profit,TP1 booked · Rest closed at entry (breakeven)
+          572,XRP/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 04:15 AM","05 Dec 2026, 04:30 AM",0.7242,0.7228,0.004030000000000001,Profit,TP1 booked · Rest closed at entry (breakeven)
+          570,ETH/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 04:15 AM","05 Dec 2026, 04:30 AM",1404.73,1403.36,0.004,Profit,TP1 booked · Rest closed at entry (breakeven)
+          569,BTC/USDT,Crypto Long 5M,LONG,"05 Dec 2026, 04:15 AM","05 Dec 2026, 04:30 AM",45957.23,45758.11,0.00289,Profit,TP1 booked · Rest closed at entry (breakeven)
+          568,XAUUSD,Gold Trend,LONG,"04 Dec 2026, 09:30 PM","05 Dec 2026, 12:57 AM",3773.53,3793.13,0.00519,Profit,Closed by team
+          567,QQQ,Nasdaq Bot,LONG,"03 Dec 2026, 09:55 PM","04 Dec 2026, 12:00 AM",672.760009765625,671.7000122070312,-0.00158,SL,Trailing stop hit
+          561,BNB/USDT,Crypto Trend,SHORT,"03 Dec 2026, 10:30 AM","03 Dec 2026, 11:59 PM",541.48,507.23,0.06325,Profit,Closed by team
+          560,XRP/USDT,Crypto Trend,SHORT,"03 Dec 2026, 10:30 AM","03 Dec 2026, 11:59 PM",0.9021,0.8381,0.07095,Profit,Closed by team
+          557,BTC/USDT,Crypto Trend,SHORT,"03 Dec 2026, 10:30 AM","03 Dec 2026, 11:59 PM",56836.31,51758.38,0.08933999999999999,Profit,Closed by team
+          559,SOL/USDT,Crypto Trend,SHORT,"03 Dec 2026, 10:30 AM","03 Dec 2026, 11:45 PM",67.86,67.06,0.01179,Profit,Closed by team
+          565,XAUUSD,Gold Trend,LONG,"03 Dec 2026, 11:30 AM","03 Dec 2026, 11:37 PM",3674.13,3737.46,0.01724,Profit,Closed by team
+          566,ZEC/USDT,Crypto Trend,LONG,"03 Dec 2026, 07:30 PM","03 Dec 2026, 10:34 PM",855.49,880.29,0.02899,Profit,Closed by team
+          564,BCH/USDT,Crypto Trend,SHORT,"03 Dec 2026, 10:30 AM","03 Dec 2026, 09:42 PM",205.3,209.4,-0.01997,Closed before SL,Closed by team
+          563,ADA/USDT,Crypto Trend,SHORT,"03 Dec 2026, 10:30 AM","03 Dec 2026, 09:42 PM",0.1403,0.1425,-0.01568,Closed before SL,Closed by team
+          558,ETH/USDT,Crypto Trend,SHORT,"03 Dec 2026, 10:30 AM","03 Dec 2026, 09:42 PM",1583.52,1612.28,-0.01816,Closed before SL,Closed by team
+          562,DOGE/USDT,Crypto Trend,SHORT,"03 Dec 2026, 10:30 AM","03 Dec 2026, 09:42 PM",0.05596,0.0566,-0.01144,Closed before SL,Closed by team
+          556,ZEC/USDT,Crypto Trend,SHORT,"03 Dec 2026, 09:30 AM","03 Dec 2026, 08:30 PM",760.61,855.49,-0.12474,Closed before SL,Reverse signal
+          554,XAUUSD,Gold Trend,SHORT,"02 Dec 2026, 06:30 AM","03 Dec 2026, 12:30 PM",3577.99,3674.13,-0.02687,Closed before SL,Reverse signal
+          552,BTC/USDT,Crypto Trend,LONG,"01 Dec 2026, 03:30 PM","03 Dec 2026, 11:30 AM",61300.59,56836.31,-0.07283,Closed before SL,Reverse signal
+          555,BNB/USDT,prime_scalper,SHORT,"03 Dec 2026, 05:25 AM","03 Dec 2026, 10:55 AM",560.11,554.33,0.00645,Profit,TP4 hit
+          553,QQQ,Nasdaq Bot,LONG,"01 Dec 2026, 08:25 PM","01 Dec 2026, 09:00 PM",666.10009765625,661.9099731445312,-0.00629,SL,Trailing stop hit
+          __END__
+      - name: Crack + backtest
+        shell: bash
+        env:
+          ENGINE: ${{ inputs.engine || 'all' }}
+          DAYS: ${{ inputs.days || '180' }}
+        run: |
+          mkdir -p results
+          python main.py --engine "$ENGINE" --days "$DAYS" 2>&1 | tee results/run.log
+      - name: Report run page par
+        if: always()
+        run: test -f results/REPORT.md && cat results/REPORT.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backtest-results
+          path: results/
