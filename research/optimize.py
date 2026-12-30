@@ -87,7 +87,7 @@ def signals(p, n, body, z, btc, longs_only):
 
 
 @njit(cache=False)
-def simulate(o, h, l, c, atr, sig, rev, k_stop, k_trail):
+def simulate(o, h, l, c, atr, sig, rev, k_stop, k_trail, max_sl=1.0):
     """Signal candle band hone ke baad agli open par entry. ATR stop, ATR trailing, ulta signal."""
     n = len(o)
     ein = np.empty(n, np.int64)
@@ -107,7 +107,8 @@ def simulate(o, h, l, c, atr, sig, rev, k_stop, k_trail):
             if sig[i - 1] == 0 or not atr[i - 1] > 0:
                 continue
             side, px, start, risk = sig[i - 1], o[i], i, atr[i - 1]
-            stop = px - side * k_stop * risk
+            # liquidation se door stop bekaar hai: max_sl par position khatam
+            stop = px - side * min(k_stop * risk, max_sl * px)
             best = px
         out = 0.0
         if side > 0 and l[i] <= stop:
@@ -131,19 +132,19 @@ def simulate(o, h, l, c, atr, sig, rev, k_stop, k_trail):
     return ein[:count], eout[:count], sides[:count], gross[:count]
 
 
-def run(data, cfg):
+def run(data, cfg, lev=LEV, max_sl=1.0):
     frames = []
     for sym, p in data.items():
         sig, rev = signals(p, cfg["n"], cfg["body"], cfg["z"], cfg["btc"], cfg["longs_only"])
         a, b, side, gross = simulate(p["o"], p["h"], p["l"], p["c"], p["atr"], sig, rev,
-                                     cfg["k_stop"], cfg["k_trail"])
+                                     cfg["k_stop"], cfg["k_trail"], max_sl)
         if len(a):
             entry, exit_ = p["t"][a], p["t"][b]
             hours = (exit_ - entry).total_seconds().to_numpy() / 3600
             net = gross - 2 * (FEE + SLIP) - FUND_8H * hours / 8
             frames.append(pd.DataFrame(dict(symbol=sym, side=side, entry=entry, exit=exit_, net=net)))
     t = pd.concat(frames, ignore_index=True)
-    t["rs"] = np.maximum(t.net * LEV * MARGIN, -MARGIN)
+    t["rs"] = np.maximum(t.net * lev * MARGIN, -MARGIN)
     return t
 
 
@@ -243,6 +244,15 @@ def report(raw):
         out.append("\n**VERDICT: " + ("test pass. Pehle paper trade karo.**" if good else
                    "test mein munafa hai par pakka nahi. Sirf paper trade.**" if weak else
                    "test FAIL. Is par paisa mat lagao.**"))
+    rows = []
+    for lev in (5, 10):
+        liq = 1 / lev - 0.005          # isolated margin, 0.5% maintenance maana
+        x = run(data[best["tf"]], best, lev, liq)
+        for p in PERIODS:
+            y = cut(x, p)
+            rows.append({"leverage": f"{lev}x", **row(p, y), "avg haar ₹": round(y.rs[y.rs < 0].mean()),
+                         "poora margin gaya (≤ -900)": int((y.rs <= -900).sum()), "max khule": peak_open(y)})
+    out.append("\n## Chuni hui setting: 5x vs 10x (liquidation ke saath)\n\n" + table(rows))
     return "\n".join(out), t
 
 
